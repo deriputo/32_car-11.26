@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <math.h>
 #include "pid.h"
+#include <math.h>
 
 /* 内部功能函数 */
 static void pid_formula_incremental(PID_T * _tpPID);
@@ -170,11 +171,19 @@ static void pid_formula_incremental(PID_T * _tpPID)
 static void pid_formula_positional(PID_T * _tpPID)
 {
     _tpPID->error = _tpPID->target - _tpPID->current;
-    _tpPID->integral += _tpPID->error;
-  
     _tpPID->p_out = _tpPID->kp * _tpPID->error;
-    _tpPID->i_out = _tpPID->ki * _tpPID->integral;
     _tpPID->d_out = _tpPID->kd * (_tpPID->error - _tpPID->last_error);
+
+    if (_tpPID->ki != 0.0f)
+    {
+        const float output = _tpPID->p_out + _tpPID->d_out
+                           + _tpPID->ki * _tpPID->integral;
+        const float delta = pid_constrain(_tpPID->ki * _tpPID->error,
+            fminf(0.0f, _tpPID->out_min - output),
+            fmaxf(0.0f, _tpPID->out_max - output));
+        _tpPID->integral += delta / _tpPID->ki;
+    }
+    _tpPID->i_out = _tpPID->ki * _tpPID->integral;
     
     _tpPID->out = _tpPID->p_out + _tpPID->i_out + _tpPID->d_out;
     

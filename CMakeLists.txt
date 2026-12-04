@@ -44,12 +44,23 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
+    App/cascade_app.c
+    App/motor_app.c
+    App/pid_app.c
+    App/tim_app.c
+    App/track_app.c
+    App/usart_app.c
+    Component/encoder/encoder_driver.c
+    Component/motor/motor_driver.c
+    Component/pid/pid.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined include paths
+    App
+    Component/encoder
+    Component/motor
+    Component/pid
 )
 
 # Add project symbols (macros)

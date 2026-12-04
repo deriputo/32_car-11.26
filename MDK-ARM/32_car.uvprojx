@@ -696,6 +696,11 @@
               <FilePath>..\App\motor_app.c</FilePath>
             </File>
             <File>
+              <FileName>cascade_app.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\App\cascade_app.c</FilePath>
+            </File>
+            <File>
               <FileName>pid_app.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\App\pid_app.c</FilePath>

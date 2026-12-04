@@ -1,13 +1,18 @@
-#ifndef __TIM_APP_H__
-#define __TIM_APP_H__
+#ifndef TIM_APP_H
+#define TIM_APP_H
 
-#include "mydefine.h"
+#include <stdbool.h>
+#include <stdint.h>
 
-extern uint8_t left_speed;
-extern uint8_t right_speed;
+#define SPEED_SAMPLE_PERIOD_MS 20U
+
+typedef struct {
+    uint32_t sequence;
+    uint32_t left_count;
+    uint32_t right_count;
+} SpeedSample;
 
 void timer_init(void);
+bool timer_take_speed_sample(SpeedSample *sample);
 
 #endif
-
-

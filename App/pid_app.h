@@ -3,9 +3,8 @@
 
 #include "mydefine.h"
 
-extern PID_T pid_angle;       
-extern uint8_t target_left;
-extern uint8_t target_right;
+extern float target_left;
+extern float target_right;
 
 typedef struct
 {
@@ -17,6 +16,6 @@ typedef struct
 } PidParams_t;
 
 void PID_Init(void);
-void PID_Task(void);
+void PID_Task(float left_speed, float right_speed);
 
 #endif

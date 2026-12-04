@@ -25,6 +25,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "mydefine.h"
+#include "cascade_app.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -92,9 +93,10 @@ int main(void)
   MX_TIM1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  timer_init();
   Motor_Init();
   PID_Init();
+  Cascade_Init();
+  timer_init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -104,6 +106,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    Cascade_Task();
   }
   /* USER CODE END 3 */
 }
