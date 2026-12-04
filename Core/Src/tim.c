@@ -21,6 +21,7 @@
 #include "tim.h"
 
 /* USER CODE BEGIN 0 */
+#include "tim_app.h"
 
 /* USER CODE END 0 */
 
@@ -108,7 +109,7 @@ void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 72-1;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 20000-1;
+  htim2.Init.Period = 1000-1;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
@@ -127,6 +128,8 @@ void MX_TIM2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM2_Init 2 */
+  // TIM2 计数频率为 1 MHz。CubeMX 重新生成后仍在此恢复控制周期。
+  __HAL_TIM_SET_AUTORELOAD(&htim2, SPEED_SAMPLE_PERIOD_MS * 1000U - 1U);
 
   /* USER CODE END TIM2_Init 2 */
 

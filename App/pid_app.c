@@ -1,9 +1,13 @@
 #include "pid_app.h"
+#include "bt_app.h"
 #include "encoder_driver.h"
 #include "motor_app.h"
 #include "pid.h"
 #include "tim_app.h"
 #include "track_app.h"
+#include "sys_app.h"
+#include "motion_app.h"
+#include "mission_app.h"
 #include <math.h>
 
 // 每次采样间隔为 20 ms。正常更新时，5 次采样覆盖约 100 ms。
@@ -11,12 +15,13 @@
 // 速度目标以脉冲/秒为单位，基础速度是左右轮目标的平均值。
 #define CRUISE_SPEED_PPS 50.0f
 #define MAX_TARGET_SPEED_PPS 100.0f
-// 外环把偏线误差换成轮速修正量。初始只用比例项，积分和微分为零。
+// 外环把偏线误差换成轮速修正量。比例项和微分项用于循迹，积分关闭。
 #define STEERING_KP 12.0f
 #define STEERING_KI 0.0f
-#define STEERING_KD 0.0f
-// 例程约定低电平表示黑线，light[0] 在最左。接线镜像时可反转误差方向。
-#define LINE_ACTIVE_LEVEL 0U
+#define STEERING_KD 4.0f
+#define STEERING_SLOWDOWN_K 4.0f  // 每单位偏差减少的 pps，设 0 关闭
+// 实车电路输出高电平表示黑线；light[0] 在最左，接线镜像时可反转误差。
+#define LINE_ACTIVE_LEVEL 1U
 #define LINE_SENSOR_ORDER_REVERSED 0U
 
 float target_left = 0.0f;
@@ -64,30 +69,30 @@ static PID_T steering_pid;   // 循迹外环，输入偏线误差，输出左右
 static PID_T pid_speed_left;  // 左轮速度环 (内环)
 static PID_T pid_speed_right; // 右轮速度环 (内环)
 
-static bool read_line_error(float *error)
+static bool read_line_error(BtControlSample *control)
 {
     // 从左到右分配权重。只取检测到黑线的探头求平均。
     static const int8_t weights[4] = {-3, -1, 1, 3};
     int16_t sum = 0;
-    uint8_t detected = 0;
 
     light_read();
     for (uint8_t i = 0; i < 4; ++i) {
         if (light[i] == LINE_ACTIVE_LEVEL) {
             sum += weights[i];
-            ++detected;
+            ++control->detected;
+            control->sensors |= (uint8_t)(1U << i);
         }
     }
 
     // 全部离开黑线或全部压住黑线时，无法判断应该往哪边转。
-    if (detected == 0U || detected == 4U) {
+    if (control->detected == 0U || control->detected == 4U) {
         return false;
     }
 
     // 例如中间两路压线时误差为 0，只有最右一路压线时误差为 +3。
-    *error = (float)sum / detected;
+    control->line_error = (float)sum / control->detected;
     if (LINE_SENSOR_ORDER_REVERSED) {
-        *error = -*error;
+        control->line_error = -control->line_error;
     }
     return true;
 }
@@ -126,20 +131,47 @@ void PID_Init(void)
              0.0f, -steering_limit, steering_limit);
 }
 
+void PID_ResetControllers(void)
+{
+    pid_reset(&steering_pid);
+    pid_reset(&pid_speed_left);
+    pid_reset(&pid_speed_right);
+    target_left = 0.0f;
+    target_right = 0.0f;
+}
+
+static float track_targets(const BtControlSample *control, bool line_valid)
+{
+    if (!line_valid) {
+        // 全白防抖期间保留最近一次循迹目标。路段超时由任务状态机处理。
+        if (control->detected == 4U) target_left = target_right = CRUISE_SPEED_PPS;
+        return 0.0f;
+    }
+
+    float turn = pid_calculate_positional(&steering_pid, -control->line_error);
+    const float base = fmaxf(0, CRUISE_SPEED_PPS - STEERING_SLOWDOWN_K * fabsf(control->line_error));
+    const float limit = fminf(base, MAX_TARGET_SPEED_PPS - base);
+    turn = fminf(limit, fmaxf(-limit, turn));
+    target_left = base + turn;
+    target_right = base - turn;
+    return turn;
+}
+
 void PID_Task(void)
 {
     // 主循环会反复调用，收到新的定时采样才更新一次控制输出。
     SpeedSample sample;
-    if (!timer_take_speed_sample(&sample)) {
+    if (BT_StopPending() || !timer_take_speed_sample(&sample)) {
         return;
     }
 
     // 两次累计计数相减得到本段脉冲数。无符号减法也能处理计数器回绕。
-    speed_window[window_index] = (SpeedWindowEntry){
+    const SpeedWindowEntry interval = {
         sample.sequence - previous_sample.sequence,
         sample.left_count - previous_sample.left_count,
         sample.right_count - previous_sample.right_count
     };
+    speed_window[window_index] = interval;
     previous_sample = sample;
     window_index = (window_index + 1U) % SPEED_WINDOW_SIZE;
 
@@ -155,20 +187,91 @@ void PID_Task(void)
     // 例如 20 ms 内得到 6 个脉冲，换算后等于 300 脉冲/秒。
     const float pulses_to_pps = (1000.0f / SPEED_SAMPLE_PERIOD_MS) / total_periods;
 
-    float line_error;
-    if (read_line_error(&line_error)) {
-        // 外环目标是居中。黑线偏右时修正量为正，让左轮加速、右轮减速。
-        const float turn = pid_calculate_positional(&steering_pid, -line_error);
-        target_left = CRUISE_SPEED_PPS + turn;
-        target_right = CRUISE_SPEED_PPS - turn;
+    BtControlSample control = {0};
+    control.periods = interval.periods;
+    const bool line_valid = read_line_error(&control);
+    const SysMode mode = SYS_GetMode();
+    bool speed_loop = false;
+    MotionOutput motion = {0};
+    if ((mode == SYS_MODE_AUTO1 || mode == SYS_MODE_AUTO2) && !BT_StopPending()) {
+        uint8_t mask = control.sensors;
+        if (LINE_SENSOR_ORDER_REVERSED) {
+            mask = ((mask & 1U) << 3) | ((mask & 2U) << 1) |
+                   ((mask & 4U) >> 1) | ((mask & 8U) >> 3);
+        }
+        const MissionSample input = {
+            .left = sample.left_count, .right = sample.right_count,
+            .periods = interval.periods,
+            .wheel_pulses = interval.left_pulses != 0U || interval.right_pulses != 0U,
+            .mask = mask, .detected = control.detected,
+        };
+        const MissionOutput output = mode == SYS_MODE_AUTO1 ?
+            MISSION_UpdateAuto1(&input) : MISSION_UpdateAuto2(&input);
+        if (output.reset_steering) {
+            pid_reset(&steering_pid);
+            // 用捕线当拍的误差初始化微分项，保留轮速内环历史。
+            steering_pid.last_error = control.line_error;
+        }
+        switch (output.drive) {
+        case MISSION_TRACK:
+            control.turn = track_targets(&control, line_valid);
+            speed_loop = true;
+            break;
+        case MISSION_WHEELS:
+            motion = output.wheels;
+            target_left = motion.direct_pwm ? 0.0f : motion.left;
+            target_right = motion.direct_pwm ? 0.0f : motion.right;
+            speed_loop = !motion.direct_pwm;
+            break;
+        case MISSION_BRAKE:
+            PID_ResetControllers();
+            break;
+        }
+    } else if (mode == SYS_MODE_IDLE && MOTION_IsActive() && !BT_StopPending()) {
+        motion = MOTION_Update(sample.left_count, sample.right_count, control.sensors);
+        if (!MOTION_IsActive()) {
+            PID_ResetControllers();
+            const MotionResult result = MOTION_GetResult();
+            BT_MotionStatus(result == MOTION_TIMEOUT ? "TIMEOUT" :
+                            result == MOTION_LINE ? "LINE" :
+                            result == MOTION_DONE ? "DONE" : "FAULT");
+        } else if (!motion.direct_pwm) {
+            target_left = motion.left;
+            target_right = motion.right;
+            speed_loop = true;
+        }
+    } else if (mode == SYS_MODE_RC && SYS_ForwardTarget() > 0.0f) {
+        target_left = target_right = SYS_ForwardTarget();
+        speed_loop = true;
     } else {
-        // 无法判断方向时将两轮目标设为零，等再次检测到有效黑线。
-        pid_reset(&steering_pid);
-        target_left = 0.0f;
-        target_right = 0.0f;
+        PID_ResetControllers();
     }
 
     // 内环比较每个轮子的目标和实测速度，分别给左右电机输出驱动指令。
-    motor_set_l(update_wheel(&pid_speed_left, target_left, left_pulses * pulses_to_pps));
-    motor_set_r(update_wheel(&pid_speed_right, target_right, right_pulses * pulses_to_pps));
+    control.left = (BtWheelSample){
+        target_left, left_pulses * pulses_to_pps, 0.0f, V_L_MAX, interval.left_pulses
+    };
+    control.right = (BtWheelSample){
+        target_right, right_pulses * pulses_to_pps, 0.0f, V_R_MAX, interval.right_pulses
+    };
+    if (motion.direct_pwm) {
+        if (BT_ApplyDrive(motion.left, motion.right)) {
+            control.left.pwm = fabsf(motion.left);
+            control.right.pwm = fabsf(motion.right);
+        }
+    } else if (speed_loop) {
+        control.left.pwm = update_wheel(&pid_speed_left, control.left.target, control.left.speed);
+        control.right.pwm = update_wheel(&pid_speed_right, control.right.target, control.right.speed);
+        (void)BT_ApplyDrive(control.left.pwm, control.right.pwm);
+    } else {
+        // RC 直接驱动电机，仍可读取轮速并记录 PWM 幅值。
+        SYS_GetManualPwm(&control.left.pwm, &control.right.pwm);
+        control.left.pwm = fabsf(control.left.pwm);
+        control.right.pwm = fabsf(control.right.pwm);
+    }
+
+    // PWM 写完后才处理诊断和入队，队列拥塞时不会等待串口。
+    if (!BT_StopPending()) {
+        BT_ReportControl(&control);
+    }
 }

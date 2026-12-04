@@ -8,5 +8,6 @@ extern float target_right;
 // 启动采样定时器前初始化，在主循环中调用 PID_Task 消费定时样本。
 void PID_Init(void);
 void PID_Task(void);
+void PID_ResetControllers(void);
 
 #endif
