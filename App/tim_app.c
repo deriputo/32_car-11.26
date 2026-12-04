@@ -2,18 +2,20 @@
 #include "encoder_driver.h"
 #include "tim.h"
 
+// 中断写入最新的一组累计计数，主循环用样本编号识别更新。
 static volatile SpeedSample latest_sample;
 static uint32_t consumed_sequence;
 
 void timer_init(void)
 {
-    // Discard any update flag set while the timer was configured.
+    // 清除初始化时留下的更新标志，从完整的 20 ms 周期开始采样。
     __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE);
     if (HAL_TIM_Base_Start_IT(&htim2) != HAL_OK) {
         Error_Handler();
     }
 }
 
+// TIM2 中断只做计数快照。测速、滤波和 PID 在主循环执行。
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM2) {
@@ -33,7 +35,7 @@ bool timer_take_speed_sample(SpeedSample *sample)
         return false;
     }
 
-    // Retry if TIM2 publishes a newer sample while the main loop is copying.
+    // 若读取期间中断写入了新样本，就重新读取，保证两路计数来自同一份快照。
     do {
         sequence = latest_sample.sequence;
         sample->left_count = latest_sample.left_count;

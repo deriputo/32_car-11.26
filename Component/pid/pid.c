@@ -172,12 +172,14 @@ static void pid_formula_positional(PID_T * _tpPID)
 {
     _tpPID->error = _tpPID->target - _tpPID->current;
     _tpPID->p_out = _tpPID->kp * _tpPID->error;
+    // 微分项用相邻两次误差的差值。当前参数按固定采样周期使用。
     _tpPID->d_out = _tpPID->kd * (_tpPID->error - _tpPID->last_error);
 
     if (_tpPID->ki != 0.0f)
     {
         const float output = _tpPID->p_out + _tpPID->d_out
                            + _tpPID->ki * _tpPID->integral;
+        // 积分只增加到输出允许的范围。已饱和时，允许积分往减轻饱和的方向变化。
         const float delta = pid_constrain(_tpPID->ki * _tpPID->error,
             fminf(0.0f, _tpPID->out_min - output),
             fmaxf(0.0f, _tpPID->out_max - output));
