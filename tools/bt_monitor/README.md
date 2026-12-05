@@ -49,7 +49,7 @@ python -m venv .venv
 | 6 | 左灯先闪两次，右灯再闪两次 |
 | 7 | 右灯先闪两次，左灯再闪两次 |
 
-PC14 默认左灯，PC15 默认右灯；默认低电平点亮。可用 <code>TURN_LED_SWAP_LR</code> 和 <code>TURN_LED_ACTIVE_LEVEL</code> 调整。有限灯光序列结束后自动双灭，<code>LED_IsComplete()</code> 置位，切换新灯光时清除。
+台架实测 PC14 为左灯，PC15 为右灯（<code>TURN_LED_SWAP_LR = 0U</code>）。两灯均为高电平点亮、低电平熄灭。可用 <code>TURN_LED_SWAP_LR</code> 和 <code>TURN_LED_ACTIVE_LEVEL</code> 调整。有限灯光序列结束后自动双灭，<code>LED_IsComplete()</code> 置位，切换新灯光时清除。
 
 ### 3 分钟台架验收
 

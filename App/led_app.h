@@ -5,7 +5,7 @@
 
 /* 左右转向灯硬件极性与左右对调宏（对应原理图 PC14/LED9 与 PC15/LED10） */
 #ifndef TURN_LED_ACTIVE_LEVEL
-#define TURN_LED_ACTIVE_LEVEL GPIO_PIN_RESET  // 默认低电平点亮
+#define TURN_LED_ACTIVE_LEVEL GPIO_PIN_SET    // 实车高电平点亮，低电平熄灭
 #endif
 
 #ifndef TURN_LED_SWAP_LR

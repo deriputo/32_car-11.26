@@ -143,6 +143,7 @@ class Monitor(Qt.QMainWindow):
         self.estop = self._button("急停  ·  空格", self._emergency_stop)
         self.estop.setStyleSheet("background:#bb2630; color:white; font-weight:700; padding:8px 16px;")
         self.mode_buttons = (
+            self._button("待命 IDLE", lambda: self._mode_command("IDLE")),
             self._button("进入遥控", lambda: self._mode_command("RC")),
             self._button("启动自主", lambda: self._mode_command("AUTO1")),
             self._button("预留停车", lambda: self._mode_command("AUTO2")),
@@ -161,10 +162,49 @@ class Monitor(Qt.QMainWindow):
         self.auto2_status = Qt.QLabel()
         column.addWidget(self.auto2_status)
         row.addWidget(self.control_ack, 1)
+        self.test_bar = Qt.QGroupBox("标定与测试指令")
+        tests = Qt.QHBoxLayout(self.test_bar)
+        self.command_input = Qt.QLineEdit()
+        self.command_input.setPlaceholderText("TEST,STR,50")
+        self.command_input.returnPressed.connect(self._send_custom)
+        tests.addWidget(self.command_input, 1)
+        tests.addWidget(self._button("发送", self._send_custom))
+        for label, command in (
+            ("左灯", "LED,TEST,3"), ("右灯", "LED,TEST,4"), ("双闪", "LED,TEST,5"),
+            ("直行50", "TEST,STR,50"), ("掉头180", "TEST,SPIN,180"),
+            ("左圆25", "TEST,ARC,L,25,360"), ("右圆25", "TEST,ARC,R,25,360"),
+            ("任务码1", "TEST,TASK,1"), ("任务码2", "TEST,TASK,2"),
+        ):
+            button = self._button(label, lambda checked=False, cmd=command: self._send(cmd))
+            button.setToolTip(command)
+            tests.addWidget(button)
+        self.start_stage = Qt.QComboBox()
+        for number, label in ((1, "发车底边"), (3, "S弯"), (4, "任务码"), (5, "大弯"),
+                              (9, "右转"), (15, "左转1"), (21, "左转2"), (27, "环岛1"),
+                              (32, "环岛2"), (37, "终点")):
+            self.start_stage.addItem(f"{number} {label}", number)
+        tests.addWidget(self.start_stage)
+        tests.addWidget(self._button("预设跳段", lambda: self._send(f"TEST,STAGE,{self.start_stage.currentData()}")))
+        column.addWidget(self.test_bar)
         self._update_controls()
         return panel
 
+    def _send_custom(self):
+        command = self.command_input.text().strip().upper()
+        if not command:
+            return
+        if not command.isascii() or not command.isprintable() or " " in command:
+            self.control_ack.setText("请输入单行 ASCII 指令，字段之间用逗号分隔")
+            return
+        if command in ("STOP", "X"):
+            self._emergency_stop()
+        elif command in ("MODE,IDLE", "MODE,RC", "MODE,AUTO1", "MODE,AUTO2"):
+            self._mode_command(command.split(",")[1])
+        else:
+            self._send(command)
+
     def _update_controls(self):
+        self.test_bar.setEnabled(self.control_online)
         for button in (self.estop, *self.mode_buttons):
             button.setEnabled(self.control_online)
         for button in self.direction_buttons:
@@ -214,6 +254,8 @@ class Monitor(Qt.QMainWindow):
         kind = event.type()
         if watched is self and kind == QtCore.QEvent.Type.WindowDeactivate:
             self._release_direction()
+        if watched is self.command_input and kind == QtCore.QEvent.Type.FocusIn:
+            self._release_direction()
         if kind not in (QtCore.QEvent.Type.KeyPress, QtCore.QEvent.Type.KeyRelease):
             return super().eventFilter(watched, event)
         if not self.control_online or not self.isActiveWindow():
@@ -224,6 +266,8 @@ class Monitor(Qt.QMainWindow):
             if pressed and not event.isAutoRepeat():
                 self._emergency_stop()
             return True
+        if self.command_input.hasFocus():
+            return super().eventFilter(watched, event)
         directions = {
             QtCore.Qt.Key.Key_W: "F", QtCore.Qt.Key.Key_A: "L",
             QtCore.Qt.Key.Key_S: "B", QtCore.Qt.Key.Key_D: "R",
@@ -274,7 +318,20 @@ class Monitor(Qt.QMainWindow):
             self.held_direction = None
             self.remote_enabled = command == "MODE,RC"
             self._update_controls()
-        self.control_ack.setText(f"已确认 {command}")
+        messages = {
+            "TASK,1": "识别到任务码 1（遮挡）", "TASK,2": "识别到任务码 2（无遮挡）",
+            "TEST,TASK,1": "已预设任务码 1", "TEST,TASK,2": "已预设任务码 2",
+            "MOTION,DONE": "标定动作完成", "MOTION,LINE": "标定动作已捕线",
+            "MOTION,TIMEOUT": "标定动作超时停车", "MOTION,FAULT": "标定动作故障停车",
+            "AUTO1,DONE": "全圈完成并停车", "AUTO1,FAULT": "自主运行故障停车",
+        }
+        if command.startswith("TEST,STAGE,"):
+            stage = command.rsplit(",", 1)[1]
+            index = self.start_stage.findData(int(stage)) if stage.isdecimal() else -1
+            label = self.start_stage.itemText(index) if index >= 0 else stage
+            self.control_ack.setText(f"已预设起步阶段 {label}")
+        else:
+            self.control_ack.setText(messages.get(command, f"已确认 {command}"))
 
     def _selected_port(self):
         index = self.ports.currentIndex()

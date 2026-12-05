@@ -132,16 +132,26 @@ static MissionOutput observe(uint8_t mask, uint32_t dl, uint32_t dr)
     return actual;
 }
 
+static void assert_lights(bool left, bool right)
+{
+    const uint32_t pins[] = {GPIO_PIN_14, GPIO_PIN_15};
+    const bool on[] = {TURN_LED_SWAP_LR ? right : left, TURN_LED_SWAP_LR ? left : right};
+    for (unsigned i = 0; i < 2; ++i) {
+        const bool high = on[i] == (TURN_LED_ACTIVE_LEVEL == GPIO_PIN_SET);
+        // BSRR 低 16 位拉高，高 16 位拉低；同一引脚应只写其中一位。
+        assert((fake_gpio.BSRR & (pins[i] | (pins[i] << 16))) ==
+               (high ? pins[i] : pins[i] << 16));
+    }
+}
+
 static void assert_off(void)
 {
-    assert(fake_gpio.BSRR == (GPIO_PIN_14 | GPIO_PIN_15));
+    assert_lights(false, false);
 }
 
 static void assert_turn_light(bool right)
 {
-    const uint32_t on = right ? GPIO_PIN_15 : GPIO_PIN_14;
-    const uint32_t other = right ? GPIO_PIN_14 : GPIO_PIN_15;
-    assert(fake_gpio.BSRR == ((on << 16) | other));
+    assert_lights(!right, right);
 }
 
 static void read_expected_stage_command(unsigned stage)
@@ -495,9 +505,9 @@ static void full_course(unsigned code)
         if (i < 10) { assert_off(); assert(mission.state == TRK_FINISH_SETTLE); }
     }
     assert(mission.state == TRK_FINISH_FLASH);
-    const uint32_t both = GPIO_PIN_14 | GPIO_PIN_15;
     for (unsigned i = 0; i <= 100; ++i) {
-        assert(fake_gpio.BSRR == (i < 100 && i / 25 % 2 == 0 ? both << 16 : both));
+        const bool on = i < 100 && i / 25 % 2 == 0;
+        assert_lights(on, on);
         observe(6, 0, 0);
     }
     for (unsigned i = 0; i < 15; ++i) observe(6, 0, 0);
