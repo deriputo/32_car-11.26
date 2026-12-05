@@ -8,10 +8,11 @@
 #include "pid_app.h"
 #include "main.h"
 
+/* 遥控看门狗超时时长 & 三档调速表（RC,SPD,1/2/3 分别对应慢/中/快） */
 #define RC_TIMEOUT_MS 400U
-static const float gear_pps[] = {25, 45, 70};
-static const float gear_pwm[] = {25, 35, 45};
-static unsigned gear = 1;
+static const float gear_pps[] = {25, 45, 70};  // 遥控前进(RC,F)使用的速度内环目标值 (pps)
+static const float gear_pwm[] = {25, 35, 45};  // 遥控后退/原地转向使用的开环 PWM 幅值
+static unsigned gear = 1;                      // 默认中档 (索引 1)
 static BtCommandKind direction = BT_CMD_RC_STOP;
 
 float SYS_ForwardTarget(void)
@@ -35,6 +36,7 @@ static void brake(void)
     manual_right = 0.0f;
 }
 
+/* 统一模式切换入口：先刹车灭灯、取消当前任务/动作，再按新模式初始化 */
 static void enter_mode(SysMode next, uint32_t now)
 {
     brake();
@@ -67,6 +69,7 @@ void SYS_GetManualPwm(float *left, float *right)
     *right = manual_right;
 }
 
+/* 遥控断连看门狗：超过 400ms 无有效指令/心跳则刹车、要求中立恢复，并开启 0.2s 快闪 */
 static void check_watchdog(uint32_t now)
 {
     if (mode == SYS_MODE_RC && !link_lost && now - last_rc_ms >= RC_TIMEOUT_MS) {
@@ -77,6 +80,7 @@ static void check_watchdog(uint32_t now)
     }
 }
 
+/* 处理遥控模式下的方向、心跳与调速指令（非 RC 模式下全部忽略） */
 static void handle_remote(const BtCommand *command, uint32_t now)
 {
     if (mode != SYS_MODE_RC) {

@@ -7,18 +7,27 @@
 
 #include <math.h>
 
+/* 任务状态机运行时上下文（第一段与第二段共用同一份状态机实例） */
 static struct {
-    MissionState state;
-    uint32_t mark_l, mark_r;
-    uint32_t stopped_ms, quiet_ms;
-    unsigned streak, white_ticks;
-    uint8_t gap_count, stripes;
-    bool needs_origin, on_stripe, first_island_right;
+    bool recovering;
+    uint32_t recovery_l, recovery_r;
+    uint8_t last_mask;
+    float last_valid_error;
+    MissionState state;          // 当前所处的赛道子阶段
+    uint32_t mark_l, mark_r;     // 阶段里程起点（用于计算本段已行进 cm）
+    uint32_t stopped_ms, quiet_ms; // stopped_ms=开始刹车时刻；quiet_ms=最近一次检测到轮脉冲时刻
+    unsigned streak, white_ticks;  // streak=特征防抖连续拍数；white_ticks=意外持续全白拍数
+    uint8_t gap_count, stripes;  // gap_count=已跨直线断口数(G1/G2)；stripes=已识别任务码横条数
+    bool needs_origin, on_stripe, first_island_right; // first_island_right=true 表示先右转绕左岛
 } mission;
 
+/* 切换子阶段：清零防抖计数，并向蓝牙上位机上报 STG1 / STG2 阶段编号 */
 static void transition(MissionState state)
 {
     mission.state = state;
+    mission.recovering = false;
+    mission.last_mask = 0;
+    mission.last_valid_error = 0.0f;
     mission.streak = 0U;
     mission.white_ticks = 0U;
     if (state >= AUTO2_INACTIVE) {
@@ -28,6 +37,7 @@ static void transition(MissionState state)
     }
 }
 
+/* 启动第一段自主：清零旧任务码和计数器，从 S 弯循迹开始 */
 void MISSION_StartAuto1(void)
 {
     saved_task_code = 0;
@@ -46,12 +56,14 @@ void MISSION_CancelAuto1(void)
     }
 }
 
+/* 记录当前编码器值作为本子阶段的里程零点 */
 static void mark(const MissionSample *sample)
 {
     mission.mark_l = sample->left;
     mission.mark_r = sample->right;
 }
 
+/* 计算自上次 mark() 以来两轮平均走过的距离 (cm) */
 static float travelled(const MissionSample *sample)
 {
     // 无符号减法允许编码器总计数回绕。
@@ -60,6 +72,7 @@ static float travelled(const MissionSample *sample)
     return (left + right) / (2.0f * WHEEL_PULSES_PER_CM);
 }
 
+/* 通用防抖确认：condition 连续成立 ticks 拍才返回 true */
 static bool confirmed(bool condition, unsigned ticks)
 {
     mission.streak = condition ? mission.streak + 1U : 0U;
@@ -81,6 +94,7 @@ static MissionOutput fault(void)
     return (MissionOutput){.drive = MISSION_BRAKE};
 }
 
+/* 启动第二段自主：必须复用第一段保存的 saved_task_code(1 或 2)，无效则直接报错停车 */
 void MISSION_StartAuto2(void)
 {
     const int code = saved_task_code;
@@ -107,6 +121,45 @@ static MissionOutput track(bool reset_steering)
     return (MissionOutput){.drive = MISSION_TRACK, .reset_steering = reset_steering};
 }
 
+/* 全白沿用上一拍有效观测；全黑使历史失效，不能靠陈旧方向转弯。 */
+static void observe_line(const MissionSample *sample)
+{
+    if (sample->mask == 0U) return;
+    mission.last_mask = sample->mask;
+    mission.last_valid_error = sample->mask == 15U ? 0.0f : sample->line_error;
+}
+
+static MissionOutput reacquire(const MissionSample *sample)
+{
+    observe_line(sample);
+    return track(true);
+}
+
+static bool side_pattern(uint8_t mask)
+{
+    return mask == 0x03U || mask == 0x07U || mask == 0x0CU || mask == 0x0EU;
+}
+
+static bool was_centered(void)
+{
+    return mission.last_mask != 0U && mission.last_mask != 15U &&
+           !side_pattern(mission.last_mask) && fabsf(mission.last_valid_error) <= 1.0f;
+}
+
+static MissionOutput step_recovery(const MissionSample *sample)
+{
+    MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
+    if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
+    if (MOTION_GetResult() != MOTION_LINE) return fault();
+
+    // 保留救车前的路线里程。单轮转向时外轮的脉冲不能折算成沿赛道前进。
+    mission.mark_l += sample->left - mission.recovery_l;
+    mission.mark_r += sample->right - mission.recovery_r;
+    mission.recovering = false;
+    mission.white_ticks = mission.streak = 0U;
+    return reacquire(sample);
+}
+
 static MissionOutput settle(MissionState state)
 {
     motor_break();
@@ -126,8 +179,10 @@ static bool begin_straight(MissionState state, float cm, float speed, bool captu
     return true;
 }
 
+/* 启动无迹双岛的定比圆弧（first=true 绕第一岛，false 绕第二岛） */
 static bool start_island(bool first)
 {
+    // 左岛顺时针 = 向右转画圆(right=true)；右岛逆时针 = 向左转画圆(right=false)
     const bool right = first ? mission.first_island_right : !mission.first_island_right;
     if (!MOTION_StartArc(right, right ? ISLAND_LEFT_RADIUS_CM : ISLAND_RIGHT_RADIUS_CM,
                         right ? ISLAND_LEFT_DEG : ISLAND_RIGHT_DEG,
@@ -136,6 +191,7 @@ static bool start_island(bool first)
     return true;
 }
 
+/* 驱动正在进行的底层运动原语，并在原语结束时推进赛道状态机 */
 static MissionOutput step_motion(const MissionSample *sample)
 {
     const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
@@ -154,19 +210,19 @@ static MissionOutput step_motion(const MissionSample *sample)
         ++mission.gap_count;
         mark(sample);
         transition(mission.gap_count == 2U ? AUTO1_TASK_CODE : AUTO1_TRACK_TO_GAPS);
-        return track(true);
+        return reacquire(sample);
     case AUTO1_CROSS_G3:
         if (!caught) return fault();
         mark(sample);
         transition(AUTO1_FIND_RIGHT_90);
-        return track(true);
+        return reacquire(sample);
     case AUTO1_ADVANCE_RIGHT:
         return settle(AUTO1_SETTLE_RIGHT);
     case AUTO1_TURN_RIGHT_90:
         LED_SetPattern(LED_OFF);
         mark(sample);
         transition(AUTO1_FIND_BOX_A);
-        return caught ? track(true) : (MissionOutput){.drive = MISSION_BRAKE, .reset_steering = true};
+        return caught ? reacquire(sample) : (MissionOutput){.drive = MISSION_BRAKE, .reset_steering = true};
     case AUTO1_ENTER_BOX_A:
         return settle(AUTO1_SETTLE_BOX_A);
     case AUTO2_CROSS_G4:
@@ -184,7 +240,7 @@ static MissionOutput step_motion(const MissionSample *sample)
         case AUTO2_ISLAND_EXIT: transition(AUTO2_TRACK_TO_G5); break;
         default: transition(AUTO2_FIND_FINISH); break;
         }
-        return track(true);
+        return reacquire(sample);
     case AUTO2_ADVANCE_LEFT:
         return settle(AUTO2_SETTLE_LEFT);
     case AUTO2_ISLAND_ENTER:
@@ -229,6 +285,7 @@ static MissionOutput straight_target(float speed)
     return (MissionOutput){.drive = MISSION_WHEELS, .wheels = {.left = speed, .right = speed}};
 }
 
+/* 地面任务码监听（1 条或 2 条横条）：压横条时锁直行防抖偏，离开第 1 条后在距离窗口内监听第 2 条 */
 static MissionOutput listen_for_task(const MissionSample *sample)
 {
     if (mission.stripes == 0U && travelled(sample) < TASK_AFTER_G2_CM) return track(false);
@@ -256,7 +313,7 @@ static MissionOutput listen_for_task(const MissionSample *sample)
         BT_TaskCode(mission.stripes);
         mark(sample);
         transition(AUTO1_TRACK_TO_G3);
-        return track(true);
+        return reacquire(sample);
     }
 
     if (over_stripe || mission.on_stripe) {
@@ -265,6 +322,7 @@ static MissionOutput listen_for_task(const MissionSample *sample)
     return track(false);
 }
 
+/* 等待小车“真停稳”（连续 AUTO1_SETTLE_MS=200ms 无编码器脉冲），停稳后再点亮灯光或原地掉头 */
 static MissionOutput wait_until_still(const MissionSample *sample)
 {
     uint32_t now = HAL_GetTick();
@@ -310,21 +368,46 @@ static float prepare_sample(const MissionSample *sample)
     if (sample->periods != 1U) {
         mission.streak = 0U;
         mission.white_ticks = 0U;
+        mission.last_mask = 0U;
     }
+    observe_line(sample);
     const bool white = sample->mask == 0U;
     mission.white_ticks = white ? mission.white_ticks + 1U : 0U;
     return travelled(sample);
 }
 
+/* 仅在指定循迹路段尝试救车。期间保留 mission.state，因此捕线后继续原任务。 */
+static MissionOutput continue_tracking(const MissionSample *sample, float cm)
+{
+    bool right = mission.last_valid_error > 0.0f;
+    bool eligible = mission.state == AUTO1_TRACK_TO_GAPS || mission.state == AUTO2_TRACK_TO_E ||
+                    mission.state == AUTO2_TRACK_TO_G5 || mission.state == AUTO2_FIND_FINISH ||
+                    (mission.state == AUTO1_FIND_RIGHT_90 && (!right || cm < RIGHT_90_AFTER_G3_CM));
+    if (eligible && mission.white_ticks == 2U && mission.last_mask != 0U &&
+        mission.last_mask != 15U && (side_pattern(mission.last_mask) ||
+                                     fabsf(mission.last_valid_error) >= 2.0f)) {
+        if (!MOTION_StartTurn(right, CORNER_MAX_DEG, false, true, CORNER_MIN_BLIND_DEG))
+            return fault();
+        mission.recovery_l = sample->left;
+        mission.recovery_r = sample->right;
+        mission.recovering = true;
+        return step_recovery(sample);
+    }
+    if (mission.white_ticks >= AUTO1_UNEXPECTED_WHITE_TICKS) return fault();
+    return track(false);
+}
+
+/* 第一段自主主状态机（每 20ms 由 PID_Task 调用一次） */
 MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
 {
+    if (mission.recovering) return step_recovery(sample);
     const float cm = prepare_sample(sample);
     const bool white = sample->mask == 0U;
     MissionOutput output = {.drive = MISSION_BRAKE};
 
     switch (mission.state) {
     case AUTO1_TRACK_TO_GAPS:
-        if (confirmed(white && cm >= (mission.gap_count ? G2_REARM_CM : START_MIN_GAP_CM),
+        if (confirmed(white && was_centered() && cm >= (mission.gap_count ? G2_REARM_CM : START_MIN_GAP_CM),
                       G12_WHITE_TICKS)) {
             return mission.gap_count ?
                 start_straight(sample, AUTO1_CROSS_G2, G2_MAX_CM, G12_STRAIGHT_PPS, true) :
@@ -392,19 +475,20 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
         return output;
     }
 
-    if (mission.white_ticks >= AUTO1_UNEXPECTED_WHITE_TICKS) return fault();
-    return track(false);
+    return continue_tracking(sample, cm);
 }
 
+/* 第二段自主主状态机（每 20ms 由 PID_Task 调用一次） */
 MissionOutput MISSION_UpdateAuto2(const MissionSample *sample)
 {
+    if (mission.recovering) return step_recovery(sample);
     const float cm = prepare_sample(sample);
     const bool white = sample->mask == 0U;
     const MissionOutput stopped = {.drive = MISSION_BRAKE};
 
     switch (mission.state) {
     case AUTO2_TRACK_TO_G4:
-        if (confirmed(white && cm >= G4_MIN_START_CM, G4_WHITE_TICKS)) {
+        if (confirmed(white && was_centered() && cm >= G4_MIN_START_CM, G4_WHITE_TICKS)) {
             if (!begin_straight(AUTO2_CROSS_G4, G4_MAX_CM, G4_STRAIGHT_PPS,
                                 true, G4_MIN_BLIND_CM)) return fault();
             return step_motion(sample);
@@ -428,7 +512,7 @@ MissionOutput MISSION_UpdateAuto2(const MissionSample *sample)
         transition(AUTO2_TURN_LEFT_90);
         return step_motion(sample);
     case AUTO2_TRACK_TO_E:
-        if (confirmed(white && cm >= ENTRY_E_AFTER_TURN_CM, ENTRY_E_WHITE_TICKS)) {
+        if (confirmed(white && was_centered() && cm >= ENTRY_E_AFTER_TURN_CM, ENTRY_E_WHITE_TICKS)) {
             if (ISLAND_ENTRY_CM > 0.0f) {
                 return start_straight(sample, AUTO2_ISLAND_ENTER, ISLAND_ENTRY_CM,
                                       ISLAND_ENTRY_PPS, false);
@@ -438,7 +522,7 @@ MissionOutput MISSION_UpdateAuto2(const MissionSample *sample)
         }
         break;
     case AUTO2_TRACK_TO_G5:
-        if (confirmed(white && cm >= G5_AFTER_X_CM, G5_WHITE_TICKS)) {
+        if (confirmed(white && was_centered() && cm >= G5_AFTER_X_CM, G5_WHITE_TICKS)) {
             if (!begin_straight(AUTO2_CROSS_G5, G5_MAX_CM, G5_STRAIGHT_PPS,
                                 true, G5_MIN_BLIND_CM)) return fault();
             return step_motion(sample);
@@ -481,6 +565,5 @@ MissionOutput MISSION_UpdateAuto2(const MissionSample *sample)
         return stopped;
     }
 
-    if (mission.white_ticks >= AUTO1_UNEXPECTED_WHITE_TICKS) return fault();
-    return track(false);
+    return continue_tracking(sample, cm);
 }

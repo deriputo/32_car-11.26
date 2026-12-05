@@ -193,6 +193,11 @@ void PID_Task(void)
     const SysMode mode = SYS_GetMode();
     bool speed_loop = false;
     MotionOutput motion = {0};
+    // 按当前顶层模式分发控制权：
+    //   1) AUTO1 / AUTO2：交由赛道任务状态机决定循迹、盲跑原语或停车；
+    //   2) IDLE + 测试动作：执行空地标定原语 (TEST,STR/ARC/TURN/SPIN)；
+    //   3) RC 前进：走速度闭环（后退/原地转向在 sys_app.c 直接开环驱动）；
+    //   4) 其他（IDLE 待命 / ESTOP 急停）：清空控制器保持制动。
     if ((mode == SYS_MODE_AUTO1 || mode == SYS_MODE_AUTO2) && !BT_StopPending()) {
         uint8_t mask = control.sensors;
         if (LINE_SENSOR_ORDER_REVERSED) {
@@ -203,7 +208,7 @@ void PID_Task(void)
             .left = sample.left_count, .right = sample.right_count,
             .periods = interval.periods,
             .wheel_pulses = interval.left_pulses != 0U || interval.right_pulses != 0U,
-            .mask = mask, .detected = control.detected,
+            .mask = mask, .detected = control.detected, .line_error = control.line_error,
         };
         const MissionOutput output = mode == SYS_MODE_AUTO1 ?
             MISSION_UpdateAuto1(&input) : MISSION_UpdateAuto2(&input);
@@ -254,6 +259,7 @@ void PID_Task(void)
     control.right = (BtWheelSample){
         target_right, right_pulses * pulses_to_pps, 0.0f, V_R_MAX, interval.right_pulses
     };
+    // 最终执行出口：全部通过 BT_ApplyDrive() 加串口级锁成对写入左右电机，防止被中断急停交错覆盖
     if (motion.direct_pwm) {
         if (BT_ApplyDrive(motion.left, motion.right)) {
             control.left.pwm = fabsf(motion.left);

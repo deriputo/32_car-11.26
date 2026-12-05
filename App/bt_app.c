@@ -4,19 +4,20 @@
 #include "usart.h"
 #include <string.h>
 
-#define RING_SIZE 1024U
-#define RING_MASK (RING_SIZE - 1U)
-#define FRAME_SIZE 112U
-#define EVENT_RESERVE 256U
-#define EVENT_QUEUE_SIZE 16U
-#define RX_QUEUE_SIZE 8U
-#define RX_LINE_SIZE 40U
-#define UART_IRQ_PRIORITY 2U
-#define STALL_PERIODS (300U / SPEED_SAMPLE_PERIOD_MS)
-#define SATURATION_PERIODS (STALL_PERIODS + 1U)
-#define DEBOUNCE_PERIODS 3U
-#define STALL_PWM 25.0f
-#define SATURATION_ERROR 10.0f
+/* ==================== 缓冲区大小与故障诊断阈值配置 ==================== */
+#define RING_SIZE 1024U                          // DMA 发送环形缓冲总字节数（必须为 2 的幂）
+#define RING_MASK (RING_SIZE - 1U)               // 环形索引取模掩码
+#define FRAME_SIZE 112U                          // 单帧最大长度（同时也是静态 dma_buffer 大小）
+#define EVENT_RESERVE 256U                       // 为 $ERR / $ACK 预留的 VIP 空间，遥测不可挤占
+#define EVENT_QUEUE_SIZE 16U                     // 待发送的异常事件缓冲槽位数
+#define RX_QUEUE_SIZE 8U                         // 蓝牙接收指令队列容量
+#define RX_LINE_SIZE 40U                         // 单行指令最大长度（足够容纳 TEST,ARC,R,150,720）
+#define UART_IRQ_PRIORITY 2U                     // 串口/DMA 抢占优先级（低于 EXTI=0 和 TIM2=1）
+#define STALL_PERIODS (300U / SPEED_SAMPLE_PERIOD_MS) // 连续 300ms(15拍) 无脉冲判堵转
+#define SATURATION_PERIODS (STALL_PERIODS + 1U)       // 连续 16 拍 PWM 顶上限且欠速判饱和
+#define DEBOUNCE_PERIODS 3U                      // 全白/全黑及各类故障恢复的防抖拍数 (60ms)
+#define STALL_PWM 25.0f                          // 判定“已驱动”的最小 PWM 门槛
+#define SATURATION_ERROR 10.0f                   // 判定“欠速”的目标-实测最小差值 (pps)
 
 #if BT_REPORT_DIVIDER < 1
 #error BT_REPORT_DIVIDER must be positive
@@ -84,6 +85,8 @@ static const char *const command_names[] = {
     [BT_CMD_LED_TEST] = "LED,TEST,",
 };
 
+/* ==================== 第一部分：DMA 非阻塞发送队列与临界区锁 ==================== */
+
 static uint32_t lock_uart(void)
 {
     // 只屏蔽串口和 DMA 等低优先级中断，编码器和 TIM2 仍可抢占。
@@ -99,6 +102,7 @@ static void unlock_uart(uint32_t saved)
     __set_BASEPRI(saved);
 }
 
+/* 从环形队列取出一整帧拷贝到静态 dma_buffer，并启动 HAL_UART_Transmit_DMA（需在锁内调用） */
 static void start_tx_locked(void)
 {
     if (tx_busy || head == tail || !huart1.hdmatx ||
@@ -119,6 +123,7 @@ static void start_tx_locked(void)
     }
 }
 
+/* 将一帧数据塞入环形发送队列：telemetry=true 时须保留 EVENT_RESERVE 空间给报错/ACK */
 static bool enqueue(const Frame *frame, bool telemetry)
 {
     bool accepted = false;
@@ -148,6 +153,9 @@ void BT_Init(void)
     (void)HAL_UART_Receive_IT(&huart1, &rx_byte, 1U);
 }
 
+/* ==================== 第二部分：串口指令接收、解析与中断级急停 ==================== */
+
+/* 将解析好的指令写入接收队列；收到 STOP/X 时立刻在中断中刹停并清空历史队列 */
 static void publish_command(BtCommandKind kind, uint16_t a, uint16_t b, char dir)
 {
     if (kind == BT_CMD_STOP) {
@@ -188,6 +196,7 @@ static bool number(const char **cursor, unsigned limit, char end, uint16_t *out)
     return true;
 }
 
+/* 解析带数值参数的测试/调速指令（RC,SPD / TEST,STR / TEST,TASK / TEST,SPIN / TEST,ARC / TEST,TURN） */
 static void parse_test(const char *p)
 {
     uint16_t a = 0, b = 0;
@@ -222,6 +231,7 @@ static void parse_test(const char *p)
     publish_command(kind, a, b, dir);
 }
 
+/* 收到换行符 '\n' 时解析一整行 ASCII 指令（自动忽略大小写，出错行只放行急停） */
 static void complete_line(void)
 {
     rx_line[rx_length] = '\0';
@@ -249,6 +259,7 @@ static void complete_line(void)
     rx_fault = false;
 }
 
+/* USART1 单字节接收中断回调：逐字节拼行，转大写，遇 '\n' 触发 complete_line() */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
 {
     if (uart != &huart1) {
@@ -290,6 +301,7 @@ bool BT_ApplyDrive(float left, float right)
     return allowed;
 }
 
+/* 供主循环 SYS_Task() 消费一条已解析指令（急停优先出队，自动跳过已过时的旧方向指令） */
 bool BT_ReadCommand(BtCommand *command)
 {
     if (!stop_pending && rx_head == rx_tail && huart1.RxState != HAL_UART_STATE_READY) {
@@ -320,6 +332,9 @@ bool BT_ReadCommand(BtCommand *command)
     return available;
 }
 
+/* ==================== 第三部分：HAL 发送完成与串口错误自愈回调 ==================== */
+
+/* DMA 发完一帧后由 USART1 TC 中断回调触发，立刻拉起队列中的下一帧 */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
 {
     if (uart == &huart1) {
@@ -330,6 +345,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
     }
 }
 
+/* 串口/DMA 异常回调：清理 ORE/FE 等接收错误并自动重挂接收，防止蓝牙接收假死 */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
 {
     if (uart != &huart1) {
@@ -355,6 +371,8 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
     }
     unlock_uart(saved);
 }
+
+/* ==================== 第四部分：无浮点字符串格式化与 $ACK 状态回报 ==================== */
 
 static void put(Frame *frame, uint8_t byte)
 {
@@ -390,6 +408,7 @@ static void put_hex(Frame *frame, uint8_t value)
     put(frame, (uint8_t)digits[value & 15U]);
 }
 
+/* 定点小数格式化（scale=10 保留1位小数，100 保留2位），避开 newlib-nano 默认不支持 %f 的坑 */
 static void put_fixed(Frame *frame, float value, uint32_t scale)
 {
     put(frame, ',');
@@ -413,6 +432,7 @@ static void put_fixed(Frame *frame, float value, uint32_t scale)
     put(frame, (uint8_t)('0' + magnitude % 10U));
 }
 
+/* 为正文自动追加 XOR 异或校验和 "*XX\r\n" 并送入 DMA 发送队列 */
 static bool send_frame(Frame *frame, bool telemetry)
 {
     if (frame->length > FRAME_SIZE - 5U) {
@@ -467,6 +487,9 @@ void BT_SendAck(const BtCommand *command)
     (void)send_frame(&frame, false);
 }
 
+/* ==================== 第五部分：7 类故障防抖诊断与 $TEL / $ERR 周期上报 ==================== */
+
+/* 将待发送的 $ERR 异常事件队列刷入 DMA 发送缓冲（单拍最多发 4 条，防突刺占满时间） */
 static void flush_events(void)
 {
     // 限制单次控制周期的格式化工作量。队列满时下个周期重试。
@@ -562,6 +585,7 @@ static uint8_t update_errors(const BtControlSample *sample, uint32_t ms)
     return mask;
 }
 
+/* 每 20ms 由 PID_Task() 写完电机后调用：执行故障诊断、刷出 $ERR、按分频打包发送 $TEL */
 void BT_ReportControl(const BtControlSample *sample)
 {
     if (huart1.hdmatx == NULL) {
