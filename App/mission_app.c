@@ -1,132 +1,128 @@
 #include "mission_app.h"
 #include "bt_app.h"
-#include "led_app.h"
 #include "main.h"
-#include "motor_app.h"
 #include "sys_app.h"
 
 #include <math.h>
 
-/* 任务状态机运行时上下文（第一段与第二段共用同一份状态机实例） */
+typedef struct {
+    bool black;           // 消抖后的状态
+    uint8_t streak;       // 连续与已确认状态不同的采样数
+    uint8_t hits;
+} StripeSensor;
+
+typedef enum {
+    TURN_FIND_SIGN, TURN_SETTLE, TURN_FLASH, TURN_FIND_CORNER, TURN_ADVANCE, TURN_PIVOT
+} TurnPhase;
+
+typedef struct {
+    MissionState first, next;
+    float sign_min_cm;
+    bool right;
+} TurnPlan;
+
+static const TurnPlan turn_plans[] = {
+    {TRK_RIGHT_FIND_SIGN, TRK_LEFT1_FIND_SIGN, RIGHT_SIGN_AFTER_CURVE_CM, true},
+    {TRK_LEFT1_FIND_SIGN, TRK_LEFT2_FIND_SIGN, LEFT1_SIGN_AFTER_TURN_CM, false},
+    {TRK_LEFT2_FIND_SIGN, TRK_ISLAND1_FIND, LEFT2_SIGN_AFTER_TURN_CM, false},
+};
+
 static struct {
-    bool recovering;
+    enum { SEEK_FIRST, LEAVE_FIRST, SEEK_SECOND, SKIP_STRIPE } bars;
+    float first_bar_cm;
+    MissionState state;
+    bool needs_origin;
+    uint32_t mark_l, mark_r;
+    uint32_t dash_l, dash_r;
     uint32_t recovery_l, recovery_r;
-    uint8_t last_mask;
+    uint32_t solid_l, solid_r;
+    bool recovering, solid_active, task_started, task_held;
+    uint32_t settle_started_ms, quiet_since_ms;
+    bool sign_center_seen, sign_holding_straight, corner_candidate;
+    uint8_t turn_streak;
+    uint8_t dash_count, curve_gaps, white_ticks, last_mask;
     float last_valid_error;
-    MissionState state;          // 当前所处的赛道子阶段
-    uint32_t mark_l, mark_r;     // 阶段里程起点（用于计算本段已行进 cm）
-    uint32_t stopped_ms, quiet_ms; // stopped_ms=开始刹车时刻；quiet_ms=最近一次检测到轮脉冲时刻
-    unsigned streak, white_ticks;  // streak=特征防抖连续拍数；white_ticks=意外持续全白拍数
-    uint8_t gap_count, stripes;  // gap_count=已跨直线断口数(G1/G2)；stripes=已识别任务码横条数
-    bool needs_origin, on_stripe, first_island_right; // first_island_right=true 表示先右转绕左岛
+    StripeSensor stripe_left, stripe_right;
 } mission;
 
-/* 切换子阶段：清零防抖计数，并向蓝牙上位机上报 STG1 / STG2 阶段编号 */
+static MissionState next_start = TRK_START_TO_DASH;
+static const MissionOutput stopped = {.drive = MISSION_BRAKE};
+
 static void transition(MissionState state)
 {
     mission.state = state;
-    mission.recovering = false;
-    mission.last_mask = 0;
-    mission.last_valid_error = 0.0f;
-    mission.streak = 0U;
+    mission.bars = SEEK_FIRST;
     mission.white_ticks = 0U;
-    if (state >= AUTO2_INACTIVE) {
-        BT_Auto2Stage((uint8_t)(state - AUTO2_INACTIVE));
-    } else {
-        BT_Auto1Stage((uint8_t)state);
-    }
+    mission.last_mask = 0U;
+    mission.corner_candidate = false;
+    mission.turn_streak = 0U;
+    BT_Auto1Stage((uint8_t)state);
 }
 
-/* 启动第一段自主：清零旧任务码和计数器，从 S 弯循迹开始 */
+bool MISSION_SelectStartStage(uint16_t stage)
+{
+    if (stage != TRK_START_TO_DASH && stage != TRK_S_CURVE &&
+        stage != TRK_TASK_CODE && stage != TRK_CURVE_DASH &&
+        stage != TRK_RIGHT_FIND_SIGN && stage != TRK_LEFT1_FIND_SIGN &&
+        stage != TRK_LEFT2_FIND_SIGN && stage != TRK_ISLAND1_FIND &&
+        stage != TRK_ISLAND2_FIND && stage != TRK_FIND_FINISH) return false;
+    next_start = (MissionState)stage;
+    return true;
+}
+
 void MISSION_StartAuto1(void)
 {
-    saved_task_code = 0;
-    mission.gap_count = 0U;
-    mission.stripes = 0U;
-    mission.on_stripe = false;
+    const MissionState start = next_start;
+    next_start = TRK_START_TO_DASH; // 跳段只影响下一次启动
+    if (start <= TRK_TASK_CODE) saved_task_code = 0;
     mission.needs_origin = true;
-    transition(AUTO1_TRACK_TO_GAPS);
+    mission.recovering = mission.solid_active = mission.task_started = mission.task_held = false;
+    mission.dash_count = mission.curve_gaps = 0U;
+    mission.stripe_left = (StripeSensor){0};
+    mission.stripe_right = (StripeSensor){0};
+    BT_SetLedPattern(LED_OFF);
+    transition(start);
 }
 
 void MISSION_CancelAuto1(void)
 {
-    if (mission.state != AUTO1_INACTIVE) {
-        MOTION_Abort();
-        transition(AUTO1_INACTIVE);
-    }
+    MOTION_Abort();
+    mission.recovering = false;
+    transition(TRK_INACTIVE);
 }
 
-/* 记录当前编码器值作为本子阶段的里程零点 */
+static MissionOutput fault(void)
+{
+    MOTION_Abort();
+    BT_SetLedPattern(LED_OFF);
+    transition(TRK_FAULT);
+    BT_Auto1Status("FAULT");
+    return stopped;
+}
+
+static float distance_from(const MissionSample *sample, uint32_t left, uint32_t right)
+{
+    // 先做无符号减法，再转浮点，允许累积脉冲回绕。
+    return ((float)(sample->left - left) + (float)(sample->right - right)) /
+           (2.0f * WHEEL_PULSES_PER_CM);
+}
+
 static void mark(const MissionSample *sample)
 {
     mission.mark_l = sample->left;
     mission.mark_r = sample->right;
 }
 
-/* 计算自上次 mark() 以来两轮平均走过的距离 (cm) */
-static float travelled(const MissionSample *sample)
+static MissionOutput track(bool reset)
 {
-    // 无符号减法允许编码器总计数回绕。
-    float left = (uint32_t)(sample->left - mission.mark_l);
-    float right = (uint32_t)(sample->right - mission.mark_r);
-    return (left + right) / (2.0f * WHEEL_PULSES_PER_CM);
+    return (MissionOutput){.drive = MISSION_TRACK, .reset_steering = reset};
 }
 
-/* 通用防抖确认：condition 连续成立 ticks 拍才返回 true */
-static bool confirmed(bool condition, unsigned ticks)
-{
-    mission.streak = condition ? mission.streak + 1U : 0U;
-    return mission.streak >= ticks;
-}
-
-static MissionOutput fault(void)
-{
-    MOTION_Abort();
-    motor_break();
-    LED_SetPattern(LED_OFF);
-    if (mission.state >= AUTO2_INACTIVE) {
-        transition(AUTO2_FAULT);
-        BT_Auto2Status("FAULT");
-    } else {
-        transition(AUTO1_FAULT);
-        BT_Auto1Status("FAULT");
-    }
-    return (MissionOutput){.drive = MISSION_BRAKE};
-}
-
-/* 启动第二段自主：必须复用第一段保存的 saved_task_code(1 或 2)，无效则直接报错停车 */
-void MISSION_StartAuto2(void)
-{
-    const int code = saved_task_code;
-    mission.needs_origin = true;
-    mission.first_island_right = code == 1; // 左岛顺时针，车辆向右画圆。
-    if (code != 1 && code != 2) {
-        mission.state = AUTO2_TRACK_TO_G4;
-        (void)fault();
-        return;
-    }
-    transition(AUTO2_TRACK_TO_G4);
-}
-
-void MISSION_CancelAuto2(void)
-{
-    if (mission.state != AUTO2_INACTIVE) {
-        MOTION_Abort();
-        transition(AUTO2_INACTIVE);
-    }
-}
-
-static MissionOutput track(bool reset_steering)
-{
-    return (MissionOutput){.drive = MISSION_TRACK, .reset_steering = reset_steering};
-}
-
-/* 全白沿用上一拍有效观测；全黑使历史失效，不能靠陈旧方向转弯。 */
 static void observe_line(const MissionSample *sample)
 {
     if (sample->mask == 0U) return;
     mission.last_mask = sample->mask;
-    mission.last_valid_error = sample->mask == 15U ? 0.0f : sample->line_error;
+    mission.last_valid_error = sample->line_error;
 }
 
 static MissionOutput reacquire(const MissionSample *sample)
@@ -146,424 +142,465 @@ static bool was_centered(void)
            !side_pattern(mission.last_mask) && fabsf(mission.last_valid_error) <= 1.0f;
 }
 
-static MissionOutput step_recovery(const MissionSample *sample)
-{
-    MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
-    if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
-    if (MOTION_GetResult() != MOTION_LINE) return fault();
-
-    // 保留救车前的路线里程。单轮转向时外轮的脉冲不能折算成沿赛道前进。
-    mission.mark_l += sample->left - mission.recovery_l;
-    mission.mark_r += sample->right - mission.recovery_r;
-    mission.recovering = false;
-    mission.white_ticks = mission.streak = 0U;
-    return reacquire(sample);
-}
-
-static MissionOutput settle(MissionState state)
-{
-    motor_break();
-    mission.stopped_ms = HAL_GetTick();
-    mission.quiet_ms = mission.stopped_ms;
-    transition(state);
-    return (MissionOutput){.drive = MISSION_BRAKE};
-}
-
-static bool begin_straight(MissionState state, float cm, float speed, bool capture, float blind_cm)
-{
-    if (!(cm > 0.0f && blind_cm >= 0.0f && blind_cm <= cm)) return false;
-    const uint32_t goal = (uint32_t)ceilf(cm * WHEEL_PULSES_PER_CM);
-    const uint32_t blind = (uint32_t)ceilf(blind_cm * WHEEL_PULSES_PER_CM);
-    if (!goal || !MOTION_StartStraight(speed, goal, capture, blind)) return false;
-    transition(state);
-    return true;
-}
-
-/* 启动无迹双岛的定比圆弧（first=true 绕第一岛，false 绕第二岛） */
-static bool start_island(bool first)
-{
-    // 左岛顺时针 = 向右转画圆(right=true)；右岛逆时针 = 向左转画圆(right=false)
-    const bool right = first ? mission.first_island_right : !mission.first_island_right;
-    if (!MOTION_StartArc(right, right ? ISLAND_LEFT_RADIUS_CM : ISLAND_RIGHT_RADIUS_CM,
-                        right ? ISLAND_LEFT_DEG : ISLAND_RIGHT_DEG,
-                        ISLAND_OUTER_PPS, false, 0.0f)) return false;
-    transition(first ? AUTO2_ISLAND_FIRST : AUTO2_ISLAND_SECOND);
-    return true;
-}
-
-/* 驱动正在进行的底层运动原语，并在原语结束时推进赛道状态机 */
 static MissionOutput step_motion(const MissionSample *sample)
 {
     const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
-    if (MOTION_IsActive()) {
-        return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
-    }
+    if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
+    if (MOTION_GetResult() != MOTION_LINE) return fault();
 
-    const MotionResult result = MOTION_GetResult();
-    const bool caught = result == MOTION_LINE;
-    if (!caught && result != MOTION_DONE) return fault();
-
-    switch (mission.state) {
-    case AUTO1_CROSS_G1:
-    case AUTO1_CROSS_G2:
-        if (!caught) return fault(); // 盲走上限不是通过断口的凭据。
-        ++mission.gap_count;
-        mark(sample);
-        transition(mission.gap_count == 2U ? AUTO1_TASK_CODE : AUTO1_TRACK_TO_GAPS);
-        return reacquire(sample);
-    case AUTO1_CROSS_G3:
-        if (!caught) return fault();
-        mark(sample);
-        transition(AUTO1_FIND_RIGHT_90);
-        return reacquire(sample);
-    case AUTO1_ADVANCE_RIGHT:
-        return settle(AUTO1_SETTLE_RIGHT);
-    case AUTO1_TURN_RIGHT_90:
-        LED_SetPattern(LED_OFF);
-        mark(sample);
-        transition(AUTO1_FIND_BOX_A);
-        return caught ? reacquire(sample) : (MissionOutput){.drive = MISSION_BRAKE, .reset_steering = true};
-    case AUTO1_ENTER_BOX_A:
-        return settle(AUTO1_SETTLE_BOX_A);
-    case AUTO2_CROSS_G4:
-    case AUTO2_TURN_LEFT_90:
-    case AUTO2_ISLAND_EXIT:
-    case AUTO2_CROSS_G5:
-        if (!caught) return fault();
-        mark(sample);
-        switch (mission.state) {
-        case AUTO2_CROSS_G4: transition(AUTO2_FIND_LEFT_90); break;
-        case AUTO2_TURN_LEFT_90:
-            LED_SetPattern(LED_OFF);
-            transition(AUTO2_TRACK_TO_E);
-            break;
-        case AUTO2_ISLAND_EXIT: transition(AUTO2_TRACK_TO_G5); break;
-        default: transition(AUTO2_FIND_FINISH); break;
-        }
-        return reacquire(sample);
-    case AUTO2_ADVANCE_LEFT:
-        return settle(AUTO2_SETTLE_LEFT);
-    case AUTO2_ISLAND_ENTER:
-        if (!start_island(true)) return fault();
-        break;
-    case AUTO2_ISLAND_FIRST:
-        if (ISLAND_BRIDGE_CM > 0.0f) {
-            if (!begin_straight(AUTO2_ISLAND_BRIDGE, ISLAND_BRIDGE_CM, ISLAND_ENTRY_PPS,
-                                false, 0.0f)) return fault();
-        } else if (!start_island(false)) return fault();
-        break;
-    case AUTO2_ISLAND_BRIDGE:
-        if (!start_island(false)) return fault();
-        break;
-    case AUTO2_ISLAND_SECOND:
-        if (!begin_straight(AUTO2_ISLAND_EXIT, ISLAND_EXIT_MAX_CM, ISLAND_EXIT_PPS,
-                            true, ISLAND_EXIT_BLIND_CM)) return fault();
-        break;
-    case AUTO2_ENTER_FINISH:
-        return settle(AUTO2_SETTLE_BEFORE_SPIN);
-    case AUTO2_SPIN_180:
-        if (!caught) return fault();
-        return settle(AUTO2_SETTLE_AFTER_SPIN);
-    default:
-        return fault();
-    }
-
-    // 定距动作已制动。下一个采样以新计数为起点执行新的原语。
-    return (MissionOutput){.drive = MISSION_BRAKE};
-}
-
-static MissionOutput start_straight(const MissionSample *sample, MissionState state,
-                                    float cm, float speed, bool capture)
-{
-    if (!begin_straight(state, cm, speed, capture, capture ? G12_BLIND_MIN_CM : 0.0f))
-        return fault();
-    return step_motion(sample);
-}
-
-static MissionOutput straight_target(float speed)
-{
-    return (MissionOutput){.drive = MISSION_WHEELS, .wheels = {.left = speed, .right = speed}};
-}
-
-/* 地面任务码监听（1 条或 2 条横条）：压横条时锁直行防抖偏，离开第 1 条后在距离窗口内监听第 2 条 */
-static MissionOutput listen_for_task(const MissionSample *sample)
-{
-    if (mission.stripes == 0U && travelled(sample) < TASK_AFTER_G2_CM) return track(false);
-
-    const bool over_stripe = sample->detected >= 3U;
-    if (mission.on_stripe) {
-        if (confirmed(!over_stripe, TASK_STRIPE_TICKS)) {
-            mission.on_stripe = false;
-            mission.streak = 0U;
-            if (++mission.stripes == 1U) mark(sample);
+    if (mission.recovering) {
+        // 从路线行程里扣掉救车时实际转过的两轮脉冲。
+        const uint32_t left = sample->left - mission.recovery_l;
+        const uint32_t right = sample->right - mission.recovery_r;
+        mission.mark_l += left;
+        mission.mark_r += right;
+        mission.dash_l += left;
+        mission.dash_r += right;
+        mission.recovering = false;
+        mission.white_ticks = 0U;
+    } else if (mission.state == TRK_CROSS_DASH) {
+        if (++mission.dash_count == 2U) {
+            mark(sample);
+            transition(TRK_S_CURVE);
+        } else {
+            mission.dash_l = sample->left;
+            mission.dash_r = sample->right;
+            transition(TRK_START_TO_DASH);
         }
     } else {
-        // 窗口从第一条后沿起算。第二条须在窗口内开始出现。
-        const bool within_window = mission.stripes == 0U || travelled(sample) <= TASK_CODE_WINDOW_CM;
-        if (confirmed(over_stripe && (within_window || mission.streak != 0U), TASK_STRIPE_TICKS)) {
-            mission.on_stripe = true;
-            mission.streak = 0U;
-        }
+        // 弧形缺口计入总里程，连续实线从捕回当拍重新起算。
+        if (mission.curve_gaps < UINT8_MAX) ++mission.curve_gaps;
+        mission.solid_active = true;
+        mission.solid_l = sample->left;
+        mission.solid_r = sample->right;
+        transition(TRK_CURVE_DASH);
     }
+    return reacquire(sample);
+}
 
-    if (mission.stripes == 2U ||
-        (mission.stripes == 1U && !mission.on_stripe && mission.streak == 0U &&
-         travelled(sample) >= TASK_CODE_WINDOW_CM)) {
-        saved_task_code = mission.stripes;
-        BT_TaskCode(mission.stripes);
+static MissionOutput track_or_recover(const MissionSample *sample)
+{
+    const bool has_side = mission.last_mask != 0U && mission.last_mask != 15U &&
+        (side_pattern(mission.last_mask) || fabsf(mission.last_valid_error) >= 2.0f);
+    if (mission.white_ticks == LINE_LOST_TICKS && has_side) {
+        if (!MOTION_StartTurn(mission.last_valid_error > 0.0f, CORNER_MAX_DEG,
+                              false, true, CORNER_MIN_BLIND_DEG)) return fault();
+        mission.recovery_l = sample->left;
+        mission.recovery_r = sample->right;
+        mission.recovering = true;
+        return step_motion(sample);
+    }
+    return mission.white_ticks >= UNEXPECTED_WHITE_TICKS ? fault() : track(false);
+}
+
+static bool stripe_rise(StripeSensor *sensor, bool black)
+{
+    if (sensor->black == black) {
+        sensor->streak = 0U;
+        return false;
+    }
+    if (++sensor->streak < TASK_STRIPE_TICKS) return false;
+    sensor->streak = 0U;
+    sensor->black = black;
+    if (black && sensor->hits < UINT8_MAX) ++sensor->hits;
+    return black;
+}
+
+static MissionOutput read_task(const MissionSample *sample)
+{
+    const bool left_black = (sample->mask & 0x01U) != 0U;
+    const bool right_black = (sample->mask & 0x08U) != 0U;
+    const bool left_rise = stripe_rise(&mission.stripe_left, left_black);
+    const bool right_rise = stripe_rise(&mission.stripe_right, right_black);
+    if (!mission.task_started && (left_rise || right_rise)) {
         mark(sample);
-        transition(AUTO1_TRACK_TO_G3);
+        mission.task_started = true;
+    }
+    const float cm = distance_from(sample, mission.mark_l, mission.mark_r);
+    if (mission.white_ticks >= UNEXPECTED_WHITE_TICKS ||
+        (!mission.task_started && cm >= TASK_SEARCH_MAX_CM)) return fault();
+
+    const bool lock_straight = left_black || right_black ||
+                               mission.stripe_left.black || mission.stripe_right.black;
+    if (mission.task_started && cm >= TASK_CODE_WINDOW_CM && !lock_straight &&
+        (sample->mask & 0x06U) != 0U) {
+        const uint8_t left = mission.stripe_left.hits, right = mission.stripe_right.hits;
+        if (left < 2U && right < 2U) return fault();
+        saved_task_code = (left >= 3U && right >= 3U) ? 2 : 1;
+        BT_TaskCode((uint8_t)saved_task_code);
+        mark(sample);
+        transition(TRK_CURVE_DASH);
         return reacquire(sample);
     }
+    if (mission.task_started && cm >= TASK_CODE_WINDOW_CM + TASK_CODE_MARGIN_CM) return fault();
+    if (lock_straight) {
+        mission.task_held = true;
+        return (MissionOutput){.drive = MISSION_WHEELS,
+                               .wheels = {.left = TASK_STRIPE_PPS, .right = TASK_STRIPE_PPS}};
+    }
+    const bool reset = mission.task_held && (sample->mask & 0x06U) != 0U;
+    if (reset) mission.task_held = false;
+    return track(reset);
+}
 
-    if (over_stripe || mission.on_stripe) {
-        return straight_target(TASK_STRIPE_PPS);
+static MissionOutput follow_curve(const MissionSample *sample, float total_cm)
+{
+    if (sample->mask == 0U) {
+        mission.solid_active = false;
+        if (total_cm >= TASK_TO_CURVE_CM && mission.white_ticks >= LINE_LOST_TICKS) {
+            if (!MOTION_StartArc(CURVE_DASH_TURN_RIGHT, CURVE_DASH_RADIUS_CM, CURVE_DASH_GAP_MAX_DEG,
+                                 CURVE_DASH_OUTER_PPS, true, CURVE_DASH_BLIND_DEG)) return fault();
+            transition(TRK_CROSS_CURVE_GAP);
+            return step_motion(sample);
+        }
+        if (mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
+    } else {
+        if (!mission.solid_active) {
+            mission.solid_l = sample->left;
+            mission.solid_r = sample->right;
+            mission.solid_active = true;
+        }
+        if (mission.curve_gaps >= CURVE_DASH_MIN_GAPS && total_cm >= CURVE_DASH_MIN_TOTAL_CM &&
+            distance_from(sample, mission.solid_l, mission.solid_r) >= CURVE_DASH_EXIT_SOLID_CM) {
+            mark(sample);
+            transition(TRK_RIGHT_FIND_SIGN);
+            return reacquire(sample);
+        }
     }
     return track(false);
 }
 
-/* 等待小车“真停稳”（连续 AUTO1_SETTLE_MS=200ms 无编码器脉冲），停稳后再点亮灯光或原地掉头 */
-static MissionOutput wait_until_still(const MissionSample *sample)
+static void turn_transition(const TurnPlan *plan, TurnPhase phase)
 {
-    uint32_t now = HAL_GetTick();
-    if (sample->wheel_pulses || sample->periods != 1U) mission.quiet_ms = now;
-    if (now - mission.stopped_ms >= AUTO1_SETTLE_TIMEOUT_MS) return fault();
-    if (now - mission.quiet_ms >= AUTO1_SETTLE_MS) {
-        switch (mission.state) {
-        case AUTO1_SETTLE_RIGHT:
-            LED_SetPattern(LED_TURN_RIGHT);
-            transition(AUTO1_WAIT_RIGHT_LED);
-            break;
-        case AUTO1_SETTLE_BOX_A:
-            if (saved_task_code != 1 && saved_task_code != 2) return fault();
-            LED_SetPattern(saved_task_code == 1 ? LED_TASK_LEFT_FIRST : LED_TASK_RIGHT_FIRST);
-            transition(AUTO1_CONFIRM_LED);
-            break;
-        case AUTO2_SETTLE_LEFT:
-            LED_SetPattern(LED_TURN_LEFT);
-            transition(AUTO2_WAIT_LEFT_LED);
-            break;
-        case AUTO2_SETTLE_BEFORE_SPIN:
-            if (!MOTION_StartTurn(FINISH_SPIN_RIGHT, FINISH_SPIN_MAX_DEG, true, true,
-                                  FINISH_SPIN_MIN_BLIND_DEG)) return fault();
-            transition(AUTO2_SPIN_180);
-            return step_motion(sample);
-        case AUTO2_SETTLE_AFTER_SPIN:
-            LED_SetPattern(LED_FINISH);
-            transition(AUTO2_FINISH_LED);
-            break;
-        default:
-            return fault();
-        }
-    }
-    return (MissionOutput){.drive = MISSION_BRAKE};
+    transition((MissionState)(plan->first + phase));
 }
 
-static float prepare_sample(const MissionSample *sample)
+static bool turn_confirmed(bool matches, uint8_t ticks)
 {
+    mission.turn_streak = matches ? mission.turn_streak + 1U : 0U;
+    return mission.turn_streak >= ticks;
+}
+
+static MissionOutput equal_speed(float pps)
+{
+    return (MissionOutput){.drive = MISSION_WHEELS, .wheels = {.left = pps, .right = pps}};
+}
+
+static MissionOutput step_pivot(const TurnPlan *plan, const MissionSample *sample)
+{
+    const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
+    if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
+    if (MOTION_GetResult() != MOTION_LINE) return fault();
+
+    mark(sample);
+    transition(plan->next);
+    return reacquire(sample);
+}
+
+static MissionOutput start_pivot(const TurnPlan *plan, const MissionSample *sample)
+{
+    if (!MOTION_StartTurn(plan->right, CORNER_90_MAX_DEG, false, true, CORNER_90_MIN_BLIND_DEG))
+        return fault();
+    turn_transition(plan, TURN_PIVOT);
+    return step_pivot(plan, sample);
+}
+
+static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *sample, float cm)
+{
+    const uint8_t wide = plan->right ? RIGHT_90_MASK_WIDE : LEFT_90_MASK_WIDE;
+    const uint8_t narrow = plan->right ? RIGHT_90_MASK_NARROW : LEFT_90_MASK_NARROW;
+    const uint8_t mask = sample->mask;
+    const bool corner_pattern = mask == wide || mask == narrow;
+    // 单外侧探头可能仍压着中心线，交给循迹 PID 纠偏。
+    const bool sign_pattern = mask == 15U || side_pattern(mask);
+    const bool within_clear = cm < SIGN_CLEAR_CM;
+    // 若标志跨过里程门槛，仍等重新看到中心线再开放直角检测。
+    if (within_clear && sign_pattern) mission.sign_center_seen = false;
+    if ((mask & 0x06U) != 0U && was_centered()) mission.sign_center_seen = true;
+
+    const bool corner_armed = !within_clear && mission.sign_center_seen;
+    if (mask != 0U) {
+        // 只允许用开放直角检测之后读到的特征做全白兜底。
+        mission.corner_candidate = corner_armed &&
+            (corner_pattern || mask == (plan->right ? 8U : 1U) || mask == 15U);
+    }
+    if (!corner_armed && cm >= SIGN_CLEAR_MAX_CM) return fault();
+    if (!corner_armed && sign_pattern) {
+        mission.turn_streak = 0U;
+        mission.sign_holding_straight = true;
+        return equal_speed(SIGN_CLEAR_PPS);
+    }
+
+    // 急弯仅扫到一拍便冲出线时，车轴已接近拐点，跳过前移。
+    if (corner_armed && mission.white_ticks >= LINE_LOST_TICKS && mission.corner_candidate)
+        return start_pivot(plan, sample);
+    const bool corner = corner_armed && corner_pattern;
+    if (turn_confirmed(corner, CORNER_90_TICKS)) {
+        if (CORNER_90_ADVANCE_CM <= 0.0f) return start_pivot(plan, sample);
+        const uint32_t goal = (uint32_t)ceilf(CORNER_90_ADVANCE_CM * WHEEL_PULSES_PER_CM);
+        if (!MOTION_StartStraight(CORNER_90_ADVANCE_PPS, goal, false, 0U)) return fault();
+        turn_transition(plan, TURN_ADVANCE);
+        const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
+        return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
+    }
+    if (corner) {
+        mission.sign_holding_straight = true;
+        return equal_speed(CORNER_90_ADVANCE_PPS);
+    }
+    if (mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
+    if (mission.sign_holding_straight && sample->mask == 0U) return equal_speed(SIGN_CLEAR_PPS);
+    const bool reset = mission.sign_holding_straight;
+    mission.sign_holding_straight = false;
+    return track(reset);
+}
+
+static MissionOutput begin_settle(MissionState state)
+{
+    mission.settle_started_ms = mission.quiet_since_ms = HAL_GetTick();
+    transition(state);
+    return stopped;
+}
+
+static MissionOutput settle_then_flash(const MissionSample *sample, LedPattern pattern, MissionState next)
+{
+    const uint32_t now = HAL_GetTick();
+    // 余转或漏拍都使本段静止时间无效，必须重新观察连续 200 ms。
+    if (sample->wheel_pulses || sample->periods != 1U) mission.quiet_since_ms = now;
+    if (now - mission.settle_started_ms >= SETTLE_TIMEOUT_MS) return fault();
+    if (now - mission.quiet_since_ms >= SETTLE_MS) {
+        BT_SetLedPattern(pattern);
+        transition(next);
+    }
+    return stopped;
+}
+
+static MissionOutput follow_turn(const MissionSample *sample, float cm)
+{
+    const TurnPlan *plan = NULL;
+    for (unsigned i = 0; i < sizeof(turn_plans) / sizeof(turn_plans[0]); ++i) {
+        const MissionState first = turn_plans[i].first;
+        if (mission.state >= first && mission.state <= first + TURN_PIVOT) {
+            plan = &turn_plans[i];
+            break;
+        }
+    }
+    if (plan == NULL) return stopped;
+
+    switch ((TurnPhase)(mission.state - plan->first)) {
+    case TURN_FIND_SIGN: {
+        const bool sign = cm >= plan->sign_min_cm && sample->mask == 15U;
+        if (turn_confirmed(sign, TURN_SIGN_TICKS)) {
+            return begin_settle((MissionState)(plan->first + TURN_SETTLE));
+        }
+        return sign ? equal_speed(SIGN_CLEAR_PPS) : track_or_recover(sample);
+    }
+    case TURN_SETTLE:
+        return settle_then_flash(sample, plan->right ? LED_TURN_RIGHT : LED_TURN_LEFT,
+                                 (MissionState)(plan->first + TURN_FLASH));
+    case TURN_FLASH:
+        if (!LED_IsComplete()) return stopped;
+        mark(sample);
+        mission.sign_center_seen = false;
+        mission.sign_holding_straight = true;
+        turn_transition(plan, TURN_FIND_CORNER);
+        return equal_speed(SIGN_CLEAR_PPS);
+    case TURN_FIND_CORNER:
+        return find_corner(plan, sample, cm);
+    case TURN_ADVANCE: {
+        const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
+        if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
+        if (MOTION_GetResult() != MOTION_DONE) return fault();
+        return start_pivot(plan, sample);
+    }
+    case TURN_PIVOT:
+        return step_pivot(plan, sample);
+    }
+    return stopped;
+}
+
+// 两处双横线采用相同的“黑、离开、再黑”消抖。距离从首条确认时算起。
+static bool double_bar(const MissionSample *sample, float cm)
+{
+    const bool black = sample->mask == 15U;
+    if ((mission.bars == LEAVE_FIRST || mission.bars == SEEK_SECOND) &&
+        cm - mission.first_bar_cm > DOUBLE_LINE_MAX_GAP_CM) {
+        // 一条过宽的黑带不能在窗口超时后被重复计数。
+        mission.bars = mission.bars == LEAVE_FIRST && black ? SKIP_STRIPE : SEEK_FIRST;
+        mission.turn_streak = 0;
+    }
+    switch (mission.bars) {
+    case SEEK_FIRST:
+        if (turn_confirmed(black, DOUBLE_LINE_TICKS)) {
+            mission.first_bar_cm = cm;
+            mission.bars = LEAVE_FIRST;
+            mission.turn_streak = 0;
+        }
+        break;
+    case SKIP_STRIPE:
+    case LEAVE_FIRST:
+        if (turn_confirmed(!black, DOUBLE_LINE_TICKS)) {
+            mission.bars = mission.bars == SKIP_STRIPE ? SEEK_FIRST : SEEK_SECOND;
+            mission.turn_streak = 0;
+        }
+        break;
+    case SEEK_SECOND:
+        return turn_confirmed(black, DOUBLE_LINE_TICKS);
+    }
+    return false;
+}
+
+typedef struct {
+    MissionState find, next;
+    float min_cm;
+    bool reverse_order;
+} IslandPlan;
+
+static const IslandPlan islands[] = {
+    {TRK_ISLAND1_FIND, TRK_ISLAND2_FIND, ISLAND1_MIN_CM, false},
+    {TRK_ISLAND2_FIND, TRK_FIND_FINISH, ISLAND2_MIN_CM, true},
+};
+
+typedef enum { FIND_BARS, ENTER_ISLAND, FIRST_RING, ALIGN_RINGS, SECOND_RING } IslandPhase;
+
+static MissionOutput motion_wheels(const MissionSample *sample)
+{
+    uint8_t mask = sample->mask;
+    if (mission.state == TRK_ISLAND1_FIRST || mission.state == TRK_ISLAND1_SECOND ||
+        mission.state == TRK_ISLAND2_FIRST || mission.state == TRK_ISLAND2_SECOND) {
+        // 环岛只用中间两路确认回线。全黑可能是横带，不作为中央实线。
+        mask = mask == 15U ? 0U : mask & 0x06U;
+    }
+    return (MissionOutput){.drive = MISSION_WHEELS,
+                           .wheels = MOTION_Update(sample->left, sample->right, mask)};
+}
+
+static MissionOutput start_distance(const MissionSample *sample, MissionState next, float cm, float pps)
+{
+    if (!(cm > 0.0f) ||
+        !MOTION_StartStraight(pps, (uint32_t)ceilf(cm * WHEEL_PULSES_PER_CM), false, 0U))
+        return fault();
+    transition(next);
+    return motion_wheels(sample);
+}
+
+static MissionOutput start_ring(const IslandPlan *plan, const MissionSample *sample, IslandPhase ring)
+{
+    bool right = saved_task_code == 2;
+    if (plan->reverse_order) right = !right;
+    if (ring == SECOND_RING) right = !right;
+    const float radius = right ? ISLAND_RIGHT_RADIUS_CM : ISLAND_LEFT_RADIUS_CM;
+    if (!MOTION_StartArc(right, radius, ISLAND_RING_MAX_DEG, ISLAND_RING_OUTER_PPS,
+                         true, ISLAND_RING_BLIND_DEG)) return fault();
+    transition((MissionState)(plan->find + ring));
+    return motion_wheels(sample);
+}
+
+static MissionOutput follow_island(const IslandPlan *plan, const MissionSample *sample, float cm)
+{
+    const IslandPhase phase = (IslandPhase)(mission.state - plan->find);
+    if (phase == FIND_BARS) {
+        if (cm < plan->min_cm) return track_or_recover(sample);
+        if (double_bar(sample, cm)) {
+            if (saved_task_code != 1 && saved_task_code != 2) return fault();
+            if (ISLAND_ENTRY_CM <= 0.0f) return start_ring(plan, sample, FIRST_RING);
+            return start_distance(sample, (MissionState)(plan->find + ENTER_ISLAND),
+                                  ISLAND_ENTRY_CM, DOUBLE_LINE_PPS);
+        }
+        if (sample->mask == 15U || (sample->mask == 0U &&
+            (mission.bars == LEAVE_FIRST || mission.bars == SEEK_SECOND)))
+            return equal_speed(DOUBLE_LINE_PPS);
+        return track_or_recover(sample);
+    }
+    if (phase == ALIGN_RINGS) {
+        if (cm >= ISLAND_MID_ALIGN_CM && (sample->mask & 6U) && sample->mask != 15U)
+            return start_ring(plan, sample, SECOND_RING);
+        return track_or_recover(sample);
+    }
+    const MissionOutput out = motion_wheels(sample);
+    if (MOTION_IsActive()) return out;
+    if (phase == ENTER_ISLAND)
+        return MOTION_GetResult() == MOTION_DONE ? start_ring(plan, sample, FIRST_RING) : fault();
+    // 两环均须实际捕回中央实线。仅编码器到角度上限时停车报错。
+    if (MOTION_GetResult() != MOTION_LINE) return fault();
+    if (phase == FIRST_RING && ISLAND_MID_ALIGN_CM <= 0.0f)
+        return start_ring(plan, sample, SECOND_RING);
+    mark(sample);
+    transition(phase == FIRST_RING ? (MissionState)(plan->find + ALIGN_RINGS) : plan->next);
+    return reacquire(sample);
+}
+
+MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
+{
+    if (mission.state == TRK_INACTIVE || mission.state == TRK_DONE ||
+        mission.state == TRK_FAULT) return stopped;
+    if (mission.recovering || mission.state == TRK_CROSS_DASH ||
+        mission.state == TRK_CROSS_CURVE_GAP) return step_motion(sample);
+
     if (mission.needs_origin) {
         mark(sample);
         mission.needs_origin = false;
     }
     if (sample->periods != 1U) {
-        mission.streak = 0U;
         mission.white_ticks = 0U;
         mission.last_mask = 0U;
+        mission.corner_candidate = false;
+        mission.solid_active = false;
+        mission.turn_streak = 0U;
+        mission.stripe_left.streak = mission.stripe_right.streak = 0U;
     }
+    mission.white_ticks = sample->mask == 0U ? mission.white_ticks + 1U : 0U;
     observe_line(sample);
-    const bool white = sample->mask == 0U;
-    mission.white_ticks = white ? mission.white_ticks + 1U : 0U;
-    return travelled(sample);
-}
-
-/* 仅在指定循迹路段尝试救车。期间保留 mission.state，因此捕线后继续原任务。 */
-static MissionOutput continue_tracking(const MissionSample *sample, float cm)
-{
-    bool right = mission.last_valid_error > 0.0f;
-    bool eligible = mission.state == AUTO1_TRACK_TO_GAPS || mission.state == AUTO2_TRACK_TO_E ||
-                    mission.state == AUTO2_TRACK_TO_G5 || mission.state == AUTO2_FIND_FINISH ||
-                    (mission.state == AUTO1_FIND_RIGHT_90 && (!right || cm < RIGHT_90_AFTER_G3_CM));
-    if (eligible && mission.white_ticks == 2U && mission.last_mask != 0U &&
-        mission.last_mask != 15U && (side_pattern(mission.last_mask) ||
-                                     fabsf(mission.last_valid_error) >= 2.0f)) {
-        if (!MOTION_StartTurn(right, CORNER_MAX_DEG, false, true, CORNER_MIN_BLIND_DEG))
-            return fault();
-        mission.recovery_l = sample->left;
-        mission.recovery_r = sample->right;
-        mission.recovering = true;
-        return step_recovery(sample);
-    }
-    if (mission.white_ticks >= AUTO1_UNEXPECTED_WHITE_TICKS) return fault();
-    return track(false);
-}
-
-/* 第一段自主主状态机（每 20ms 由 PID_Task 调用一次） */
-MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
-{
-    if (mission.recovering) return step_recovery(sample);
-    const float cm = prepare_sample(sample);
-    const bool white = sample->mask == 0U;
-    MissionOutput output = {.drive = MISSION_BRAKE};
+    const float cm = distance_from(sample, mission.mark_l, mission.mark_r);
 
     switch (mission.state) {
-    case AUTO1_TRACK_TO_GAPS:
-        if (confirmed(white && was_centered() && cm >= (mission.gap_count ? G2_REARM_CM : START_MIN_GAP_CM),
-                      G12_WHITE_TICKS)) {
-            return mission.gap_count ?
-                start_straight(sample, AUTO1_CROSS_G2, G2_MAX_CM, G12_STRAIGHT_PPS, true) :
-                start_straight(sample, AUTO1_CROSS_G1, G1_MAX_CM, G12_STRAIGHT_PPS, true);
-        }
-        break;
-    case AUTO1_TASK_CODE:
-        output = listen_for_task(sample);
-        if (output.drive != MISSION_TRACK || output.reset_steering) return output;
-        break;
-    case AUTO1_TRACK_TO_G3:
-        if (confirmed(white && cm >= TASK_TO_G3_CM, G3_WHITE_TICKS)) {
-            if (!MOTION_StartArc(G3_TURN_RIGHT, G3_RADIUS_CM, G3_MAX_DEG, G3_OUTER_PPS,
-                                 true, G3_MIN_BLIND_DEG)) return fault();
-            transition(AUTO1_CROSS_G3);
+    case TRK_START_TO_DASH:
+        if (mission.white_ticks >= LINE_LOST_TICKS && was_centered() &&
+            cm >= START_MIN_DASH_CM && (mission.dash_count == 0U ||
+            distance_from(sample, mission.dash_l, mission.dash_r) >= DASH_REARM_CM)) {
+            const uint32_t goal = (uint32_t)ceilf(DASH_MAX_CM * WHEEL_PULSES_PER_CM);
+            const uint32_t blind = (uint32_t)ceilf(DASH_BLIND_CM * WHEEL_PULSES_PER_CM);
+            if (!MOTION_StartStraight(DASH_STRAIGHT_PPS, goal, true, blind)) return fault();
+            transition(TRK_CROSS_DASH);
             return step_motion(sample);
         }
-        break;
-    case AUTO1_FIND_RIGHT_90: {
-        const bool corner = cm >= RIGHT_90_AFTER_G3_CM &&
-            (sample->mask == RIGHT_90_MASK_WIDE || sample->mask == RIGHT_90_MASK_NARROW);
-        if (confirmed(corner, RIGHT_90_TICKS)) {
-            if (RIGHT_90_ADVANCE_CM <= 0.0f) return settle(AUTO1_SETTLE_RIGHT);
-            return start_straight(sample, AUTO1_ADVANCE_RIGHT, RIGHT_90_ADVANCE_CM,
-                                  RIGHT_90_ADVANCE_PPS, false);
+        return track_or_recover(sample);
+    case TRK_S_CURVE:
+        if (cm >= S_CURVE_MIN_CM && sample->mask != 0U) {
+            mark(sample);
+            transition(TRK_TASK_CODE);
+            return read_task(sample);
         }
-        if (corner) return straight_target(RIGHT_90_ADVANCE_PPS);
-        break;
+        return track_or_recover(sample);
+    case TRK_TASK_CODE:
+        return read_task(sample);
+    case TRK_CURVE_DASH:
+        return follow_curve(sample, cm);
+    case TRK_ISLAND1_FIND: case TRK_ISLAND1_ENTER: case TRK_ISLAND1_FIRST:
+    case TRK_ISLAND1_ALIGN: case TRK_ISLAND1_SECOND:
+        return follow_island(&islands[0], sample, cm);
+    case TRK_ISLAND2_FIND: case TRK_ISLAND2_ENTER: case TRK_ISLAND2_FIRST:
+    case TRK_ISLAND2_ALIGN: case TRK_ISLAND2_SECOND:
+        return follow_island(&islands[1], sample, cm);
+    case TRK_FIND_FINISH: {
+        const bool stripe = cm >= FINISH_MIN_CM && sample->mask == 15U;
+        if (turn_confirmed(stripe, ZEBRA_ENTRY_TICKS))
+            return start_distance(sample, TRK_CROSS_FINISH, FINISH_CROSS_CM, FINISH_CROSS_PPS);
+        return stripe ? equal_speed(FINISH_CROSS_PPS) : track_or_recover(sample);
     }
-    case AUTO1_FIND_BOX_A: {
-        const bool marker = cm >= BOX_A_AFTER_TURN_CM && sample->mask == 15U;
-        if (confirmed(marker, BOX_A_BLACK_TICKS)) {
-            if (BOX_A_ENTER_CM <= 0.0f) return settle(AUTO1_SETTLE_BOX_A);
-            return start_straight(sample, AUTO1_ENTER_BOX_A, BOX_A_ENTER_CM, BOX_A_ENTER_PPS, false);
-        }
-        if (marker) return straight_target(BOX_A_ENTER_PPS);
-        break;
+    case TRK_CROSS_FINISH: {
+        const MissionOutput out = motion_wheels(sample);
+        if (MOTION_IsActive()) return out;
+        return MOTION_GetResult() == MOTION_DONE ? begin_settle(TRK_FINISH_SETTLE) : fault();
     }
-    case AUTO1_CROSS_G1:
-    case AUTO1_CROSS_G2:
-    case AUTO1_CROSS_G3:
-    case AUTO1_ADVANCE_RIGHT:
-    case AUTO1_TURN_RIGHT_90:
-    case AUTO1_ENTER_BOX_A:
-        return step_motion(sample);
-    case AUTO1_SETTLE_RIGHT:
-    case AUTO1_SETTLE_BOX_A:
-        return wait_until_still(sample);
-    case AUTO1_WAIT_RIGHT_LED:
+    case TRK_FINISH_SETTLE:
+        return settle_then_flash(sample, LED_FINISH, TRK_FINISH_FLASH);
+    case TRK_FINISH_FLASH:
         if (LED_IsComplete()) {
-            if (!MOTION_StartTurn(true, RIGHT_90_MAX_DEG, false, true, RIGHT_90_MIN_BLIND_DEG))
-                return fault();
-            transition(AUTO1_TURN_RIGHT_90);
-            return step_motion(sample);
-        }
-        return output;
-    case AUTO1_CONFIRM_LED:
-        if (LED_IsComplete()) {
-            LED_SetPattern(LED_OFF);
-            transition(AUTO1_DONE);
+            transition(TRK_DONE);
             BT_Auto1Status("DONE");
         }
-        return output;
-    default:
-        return output;
-    }
-
-    return continue_tracking(sample, cm);
-}
-
-/* 第二段自主主状态机（每 20ms 由 PID_Task 调用一次） */
-MissionOutput MISSION_UpdateAuto2(const MissionSample *sample)
-{
-    if (mission.recovering) return step_recovery(sample);
-    const float cm = prepare_sample(sample);
-    const bool white = sample->mask == 0U;
-    const MissionOutput stopped = {.drive = MISSION_BRAKE};
-
-    switch (mission.state) {
-    case AUTO2_TRACK_TO_G4:
-        if (confirmed(white && was_centered() && cm >= G4_MIN_START_CM, G4_WHITE_TICKS)) {
-            if (!begin_straight(AUTO2_CROSS_G4, G4_MAX_CM, G4_STRAIGHT_PPS,
-                                true, G4_MIN_BLIND_CM)) return fault();
-            return step_motion(sample);
-        }
-        break;
-    case AUTO2_FIND_LEFT_90: {
-        const bool corner = cm >= LEFT_90_AFTER_G4_CM &&
-            (sample->mask == LEFT_90_MASK_WIDE || sample->mask == LEFT_90_MASK_NARROW);
-        if (confirmed(corner, LEFT_90_TICKS)) {
-            if (LEFT_90_ADVANCE_CM <= 0.0f) return settle(AUTO2_SETTLE_LEFT);
-            return start_straight(sample, AUTO2_ADVANCE_LEFT, LEFT_90_ADVANCE_CM,
-                                  LEFT_90_ADVANCE_PPS, false);
-        }
-        if (corner) return straight_target(LEFT_90_ADVANCE_PPS);
-        break;
-    }
-    case AUTO2_WAIT_LEFT_LED:
-        if (!LED_IsComplete()) return stopped;
-        if (!MOTION_StartTurn(false, LEFT_90_MAX_DEG, false, true, LEFT_90_MIN_BLIND_DEG))
-            return fault();
-        transition(AUTO2_TURN_LEFT_90);
-        return step_motion(sample);
-    case AUTO2_TRACK_TO_E:
-        if (confirmed(white && was_centered() && cm >= ENTRY_E_AFTER_TURN_CM, ENTRY_E_WHITE_TICKS)) {
-            if (ISLAND_ENTRY_CM > 0.0f) {
-                return start_straight(sample, AUTO2_ISLAND_ENTER, ISLAND_ENTRY_CM,
-                                      ISLAND_ENTRY_PPS, false);
-            }
-            if (!start_island(true)) return fault();
-            return step_motion(sample);
-        }
-        break;
-    case AUTO2_TRACK_TO_G5:
-        if (confirmed(white && was_centered() && cm >= G5_AFTER_X_CM, G5_WHITE_TICKS)) {
-            if (!begin_straight(AUTO2_CROSS_G5, G5_MAX_CM, G5_STRAIGHT_PPS,
-                                true, G5_MIN_BLIND_CM)) return fault();
-            return step_motion(sample);
-        }
-        break;
-    case AUTO2_FIND_FINISH: {
-        const bool marker = cm >= FINISH_AFTER_G5_CM && sample->mask == 15U;
-        if (confirmed(marker, FINISH_BLACK_TICKS)) {
-            if (FINISH_ENTER_CM <= 0.0f) return settle(AUTO2_SETTLE_BEFORE_SPIN);
-            return start_straight(sample, AUTO2_ENTER_FINISH, FINISH_ENTER_CM,
-                                  FINISH_ENTER_PPS, false);
-        }
-        if (marker) return straight_target(FINISH_ENTER_PPS);
-        break;
-    }
-    case AUTO2_SETTLE_LEFT:
-    case AUTO2_SETTLE_BEFORE_SPIN:
-    case AUTO2_SETTLE_AFTER_SPIN:
-        return wait_until_still(sample);
-    case AUTO2_CROSS_G4:
-    case AUTO2_ADVANCE_LEFT:
-    case AUTO2_TURN_LEFT_90:
-    case AUTO2_ISLAND_ENTER:
-    case AUTO2_ISLAND_FIRST:
-    case AUTO2_ISLAND_BRIDGE:
-    case AUTO2_ISLAND_SECOND:
-    case AUTO2_ISLAND_EXIT:
-    case AUTO2_CROSS_G5:
-    case AUTO2_ENTER_FINISH:
-    case AUTO2_SPIN_180:
-        return step_motion(sample);
-    case AUTO2_FINISH_LED:
-        if (LED_IsComplete()) {
-            LED_SetPattern(LED_OFF);
-            transition(AUTO2_DONE);
-            BT_Auto2Status("DONE");
-        }
         return stopped;
     default:
-        return stopped;
+        return follow_turn(sample, cm);
     }
-
-    return continue_tracking(sample, cm);
 }

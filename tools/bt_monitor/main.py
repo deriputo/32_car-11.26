@@ -144,8 +144,8 @@ class Monitor(Qt.QMainWindow):
         self.estop.setStyleSheet("background:#bb2630; color:white; font-weight:700; padding:8px 16px;")
         self.mode_buttons = (
             self._button("进入遥控", lambda: self._mode_command("RC")),
-            self._button("启动第一段", lambda: self._mode_command("AUTO1")),
-            self._button("启动第二段", lambda: self._mode_command("AUTO2")),
+            self._button("启动自主", lambda: self._mode_command("AUTO1")),
+            self._button("预留停车", lambda: self._mode_command("AUTO2")),
         )
         for button in (self.estop, *self.mode_buttons):
             row.addWidget(button)
@@ -241,14 +241,18 @@ class Monitor(Qt.QMainWindow):
         if command.startswith("STG1,"):
             stage = command.split(",", 1)[1]
             labels = (
-                "已退出", "循迹找直线断口", "盲走 G1", "盲走 G2", "读取任务码", "循迹找 G3",
-                "沿弧跨越 G3", "寻找右直角", "对准转轴", "右转前停稳", "右转灯",
-                "右转捕线", "寻找 A 框", "驶入 A 框", "A 框停稳", "任务码灯光",
-                "已完成", "异常停车",
+                "已退出", "发车与底边循迹", "跨直线虚线", "不对称 S 弯", "读取三列任务码",
+                "大弯循迹", "跨圆弧虚线", "全圈完成并停车", "异常停车",
+                "寻找右转标志", "右标停稳", "右灯闪烁", "越右标找直角", "右直角对轴", "右转捕线",
+                "寻找左转标志 1", "左标 1 停稳", "左灯 1 闪烁", "越左标 1 找直角", "左直角 1 对轴", "左转 1 捕线",
+                "寻找左转标志 2", "左标 2 停稳", "左灯 2 闪烁", "越左标 2 找直角", "左直角 2 对轴", "左转 2 捕线",
+                "寻找双横线 1", "越过双横线 1", "环岛 1 首环", "环岛 1 中线对齐", "环岛 1 次环",
+                "中段凹弯与双横线 2", "越过双横线 2", "环岛 2 首环", "环岛 2 中线对齐", "环岛 2 次环",
+                "左上弯与寻找斑马线", "越过斑马线", "终点停稳", "终点双闪",
             )
             index = int(stage) if len(stage) <= 2 and stage.isdecimal() else len(labels)
             label = labels[index] if index < len(labels) else stage
-            self.auto1_status.setText(f"第一段 {stage}  {label}")
+            self.auto1_status.setText(f"自主 {stage}  {label}")
             return
         if command.startswith("STG2,"):
             stage = command.split(",", 1)[1]

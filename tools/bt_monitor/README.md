@@ -27,8 +27,8 @@ python -m venv .venv
 | <code>STOP</code> / <code>X</code> | 所有模式都能急停。USART1 收到完整指令后立即写入电机制动，主循环优先取消运动和灯光并锁定急停。回复 <code>ACK,STOP</code>。 |
 | <code>MODE,IDLE</code> | 双灯熄灭，停车待命，也是上电默认模式。 |
 | <code>MODE,RC</code> | 双灯常亮并停车，等待方向。 |
-| <code>MODE,AUTO1</code> | 双灯熄灭，启动第一段自主任务，并重新读取地面任务码。 |
-| <code>MODE,AUTO2</code> | 从 B 框启动第二段，使用已保存的地面任务码。任务码无效时停车并报故障。 |
+| <code>MODE,AUTO1</code> | 双灯熄灭，启动新版自主赛道，默认从 S 发车。 |
+| <code>MODE,AUTO2</code> | 停车预留模式。 |
 | <code>TEST,TASK,1</code> / <code>TEST,TASK,2</code> | 待命且没有标定动作时设置任务码，仅供独立试跑第二段。 |
 | <code>RC,F</code> / <code>RC,B</code> | 遥控模式下前进／后退。 |
 | <code>RC,L</code> / <code>RC,R</code> | 遥控模式下原地左转／右转，两轮反向。 |
@@ -36,7 +36,7 @@ python -m venv .venv
 | <code>HB</code> | 遥控中立心跳，刷新看门狗。 |
 | <code>LED,TEST,0</code> 到 <code>LED,TEST,7</code> | 待命模式下测试灯光。 |
 
-方向和 HB 不回复 ACK，避免重复心跳挤占遥测。自动模式中忽略全部 <code>RC,*</code> 和 <code>HB</code>。遥控模式持续 400 ms 没有收到有效遥控指令或 HB 就刹车并同步快闪。通信恢复后先发 <code>HB</code> 或 <code>RC,S</code> 确认中立，再发新方向；持续重发的旧方向不会重新启动电机。遥控驱动挡位默认 35 PWM，此阶段只在固件中配置。
+方向和 HB 不回复 ACK，避免重复心跳挤占遥测。自动模式中忽略全部 <code>RC,*</code> 和 <code>HB</code>。遥控模式持续 400 ms 没有收到有效遥控指令或 HB 就刹车并同步快闪。通信恢复后先发 <code>HB</code> 或 <code>RC,S</code> 确认中立，再发新方向；持续重发的旧方向不会重新启动电机。遥控默认中档。前进使用 45 pps 闭环控制，后退与原地转向使用 60% 开环 PWM。可通过 <code>RC,SPD,1</code> 到 <code>RC,SPD,3</code> 切换挡位。
 
 | 灯光 ID | 实际效果 |
 | --- | --- |
@@ -57,24 +57,31 @@ PC14 默认左灯，PC15 默认右灯；默认低电平点亮。可用 <code>TUR
 2. **第 2 分钟，遥控和超时。** 发 <code>MODE,RC</code>，应双常亮且停车。按住 W 再松开，车轮应停止。用手机每 100 ms 发 <code>RC,F</code> 后停止发送，不发 <code>RC,S</code>；最后一条后约 400 ms 应制动，双灯 0.2 s 亮、0.2 s 灭。先发 <code>HB</code> 验证只恢复灯，随后再发 <code>RC,F</code> 才允许运动。
 3. **第 3 分钟，急停优先级。** 把黑线对准中间传感器并发 <code>MODE,AUTO1</code>，车轮应开始循迹驱动。发 <code>RC,B</code> 验证不会反转，然后按空格或发送 <code>STOP</code>，应立即制动。再发方向验证仍停，显式发 <code>MODE,RC</code> 才退出急停。也可在 <code>LED,TEST,6</code> 闪灯中发 <code>X</code>，检查灯光立即取消。
 
-## 第一段自主状态
+## 新版单圈赛道
 
-上位机显示 <code>ACK,STG1,编号</code> 对应的阶段。<code>ACK,TASK,1</code> 或 <code>ACK,TASK,2</code> 表示任务码已锁定。A 框停车并完成灯光后，设备发送 <code>ACK,AUTO1,DONE</code>。断口盲走到上限仍未捕线、运动原语超时或停车后未能稳定时，设备停车、熄灯并发送 <code>ACK,AUTO1,FAULT</code>。
+当前实现考核项 1～10。发送 `MODE,AUTO1` 后，从 S 点依次通过底边虚线、S 弯、
+三列任务码和右侧大弯道虚线。随后按右、左 1、左 2 的顺序识标、停稳、闪灯、
+越标并通过实际直角。左直角 2 捕线后依任务码完成两处八字环岛，越过斑马线、停稳并双闪两次后，返回 `ACK,AUTO1,DONE`。
+`MODE,AUTO2` 是兼容旧按钮的停车预留指令。
 
-开始试跑前，按场地实测尺寸调整 <code>App/mission_app.h</code> 中的起步距离、断口上限、任务码窗口、G3 半径、右转对轴距离和 A 框入框距离。角灯亮起前要求连续约 200 ms 无编码器脉冲。正式交接应等第一段显示已完成后再切换遥控。中途切走会取消第一段。
+`ACK,STG1,编号` 对应 0 退出、1 发车与底边循迹、2 跨直线虚线、3 S 弯、
+4 三列码、5 大弯循迹、6 跨弧形虚线、7 全圈完成并停车、8 异常停车。
+9～14 为右转，15～20 为左转 1，21～26 为左转 2。各组六个阶段依次是找标、
+停稳、闪灯、越标找直角、对轴、单轮转弯捕线。
+27～31 和 32～36 分别为两处环岛：找双横线、越线、首环、中心线对齐、次环。
+37～40 依次为寻找斑马线、定距越线、停稳、终点双闪。随后上报 7 和一次 `ACK,AUTO1,DONE`。
+`ACK,TASK,1` 表示遮挡右侧短线，`ACK,TASK,2` 表示不遮挡。
 
-## 第二段自主状态
-
-上位机分别显示 STG1 和 STG2。第二段用 <code>ACK,STG2,编号</code> 上报阶段，终点双灯结束后发 <code>ACK,AUTO2,DONE</code>。任务码无效、捕线动作达到上限仍未捕线、原语超时、编码器显示方向异常或单轮未参与应由双轮完成的动作时，以及停车迟迟无法稳定时，车辆制动并发送 <code>ACK,AUTO2,FAULT</code>。
-
-独立联调时发 <code>MODE,IDLE</code>、<code>TEST,TASK,1</code> 或 <code>TEST,TASK,2</code>，把车在 B 框摆正后再发 <code>MODE,AUTO2</code>。正式跑赛道时，任务码由第一段地面横条写入。第二段依次经过 G4、左直角、入口 E、双岛、出口 X、G5 和终点 T。掉头捕获纵向线后须再次连续 200 ms 无编码器脉冲才会闪终点灯。
-
-左右岛的半径、圈角和衔接距离都在 <code>App/mission_app.h</code>。按赛图左岛顺时针对应右转圆，右岛逆时针对应左转圆。边界和尺寸以实测为准。
+待命且无标定动作时，可发送 `TEST,STAGE,<n>`，其中 `n` 可为
+1、3、4、5、9、15、21、27、32 或 37。把车摆在相应的入口实线上，转向单测时要给预设的
+识标最小距离留出余量。发送 `MODE,AUTO1` 起步，使用一次后恢复默认入口。
+从任务码之后的任一入口续考时保留已有任务码，也可在待命时用 `TEST,TASK,1` 或 `TEST,TASK,2` 预设。
+`App/mission_app.h` 的距离和角度为实车标定初值。
 
 ## 固件自检
 
-1. 双向蓝牙需要交叉连接：模块 RX 接 PB6（USART1 TX），模块 TX 接 PB7（USART1 RX），并共地。使信号电平与模块要求匹配。确保电机在测试时不会带动车辆移动。
-2. 上电，用蓝牙 COM 串口助手或兼容 3.3 V 的 USB 串口接 PB6，以 115200、8N1 检查带 CRLF 的 <code>$TEL</code>。正常每秒约 25 条，<code>ms</code> 每帧约增加 40。可分别移动四路传感器上方的黑白纸，确认每一位的位置与极性。
+1. 双向蓝牙需要交叉连接：模块 RX 接 PA9（USART1 TX），模块 TX 接 PA10（USART1 RX），并共地。使信号电平与模块要求匹配。确保电机在测试时不会带动车辆移动。
+2. 上电，用蓝牙 COM 串口助手或兼容 3.3 V 的 USB 串口接 PA9，以 115200、8N1 检查带 CRLF 的 <code>$TEL</code>。正常每秒约 25 条，<code>ms</code> 每帧约增加 40。可分别移动四路传感器上方的黑白纸，确认每一位的位置与极性。
 3. 四路移至白底并保持约 60 ms，应有代码 1 的触发事件，恢复正常走线后三个采样周期应有恢复事件。四路同时覆盖黑线同理应触发代码 2。调试器可读取 <code>bt_tx_stats</code>，分别查看 TEL 丢弃、事件队列溢出、UART 错误和 DMA 失败帧数。
 4. 在受控台架条件下验证轮速异常，保持有效走线和非零转速目标，模拟一路编码器无脉冲。该轮指令达到 25 后，持续 15 个可确认的采样区间应出现相应堵转告警。若输出继续达到上限且误差大于 10 pps，应出现该轮饱和告警。恢复脉冲后观察对应恢复事件。
 
@@ -120,3 +127,13 @@ PC14 默认左灯，PC15 默认右灯；默认低电平点亮。可用 <code>TUR
 全白和全黑的 TEL 位即时反映传感器状态，ERR 触发和恢复各需连续三次。轮速异常及采样丢拍的恢复也需连续三次满足恢复条件。单通道编码器无脉冲只能提示可能堵转、断线或动力不足，无法单独确定故障原因。
 
 发送队列为 1024 字节，优先给事件预留空间，遥测放不下时整帧丢弃。异常触发/恢复先进入有限的事件队列，串口恢复之后继续发送。校验失败的帧不会进入曲线、告警或录制。
+
+### 全圈主机回归
+
+在工程根目录的 PowerShell 运行以下命令。使用本机 GCC，将可执行文件写入已有的工作目录。测试按 20 ms 输入模拟采样，调用固件的 PID、任务、运动、蓝牙和灯光代码，记录电机写入与灯光电平。
+
+```powershell
+$testExe = Join-Path $env:TEMP "car_full_lap.exe"
+gcc -std=c11 -Wall -Wextra -Werror -Itests/full_lap -IApp -IComponent/pid -IComponent/encoder -include tests/full_lap/fixture_app.h tests/full_lap/full_lap.c App/bt_app.c App/sys_app.c App/pid_app.c App/motion_app.c App/led_app.c Component/pid/pid.c -lm -o $testExe
+if ($LASTEXITCODE -eq 0) { & $testExe }
+```

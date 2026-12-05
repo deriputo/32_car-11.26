@@ -61,7 +61,7 @@
 ### 定时器PWM配置
 
 #### 选择定时器和通道
-1. 选择一个定时器（如TIM1）
+1. 选择一个定时器（如TIM3）
 2. 选择通道配置为 **PWM Generation CHx**
 
 #### 参数配置
@@ -80,21 +80,21 @@
 
 ### 配置示例
 
-以TIM1为例，双电机配置：
+本车外接 TB6612FNG，使用 TIM3，双电机配置：
 
 ```
-定时器: TIM1
-- CH1: 左电机PWM
-- CH2: 右电机PWM
+定时器: TIM3
+- CH1 (PA6): 左电机 PWM
+- CH2 (PA7): 右电机 PWM
 
 GPIO:
-- PE9:  左电机IN1 (GPIO_Output)
-- PE11: 左电机IN2 (GPIO_Output)
-- PE13: 右电机IN1 (GPIO_Output)
-- PE14: 右电机IN2 (GPIO_Output)
+- PA2: 左电机 IN1 (GPIO_Output)
+- PA3: 左电机 IN2 (GPIO_Output)
+- PA4: 右电机 IN1 (GPIO_Output)
+- PA5: 右电机 IN2 (GPIO_Output)
 
 定时器参数:
-- Prescaler: 71 (假设72MHz时钟，PWM频率约1kHz)
+- Prescaler: 5（72 MHz 定时器时钟，PWM 频率为 12 kHz）
 - ARR: 999
 - Pulse: 0
 ```
@@ -103,7 +103,7 @@ GPIO:
 
 CubeMX生成代码后，在`main.c`中会自动生成：
 - `MX_GPIO_Init()`: GPIO初始化
-- `MX_TIM1_Init()`: 定时器初始化
+- `MX_TIM3_Init()`: 定时器初始化
 
 **重要**：这些初始化函数会在`main()`中的`HAL_Init()`之后自动调用，无需手动调用。
 
@@ -120,17 +120,17 @@ Motor_t right_motor;
 void Motor_Init(void)
 {
     // 左电机配置
-    Motor_Create(&left_motor, &htim1,
+    Motor_Create(&left_motor, &htim3,
                  TIM_CHANNEL_1,                          // PWM通道
-                 GPIOE, GPIO_PIN_9,                      // IN1 GPIO
-                 GPIOE, GPIO_PIN_11,                     // IN2 GPIO
+                 GPIOA, GPIO_PIN_2,                      // IN1 GPIO
+                 GPIOA, GPIO_PIN_3,                     // IN2 GPIO
                  0);                                     // 正装/反装
 
     // 右电机配置
-    Motor_Create(&right_motor, &htim1,
+    Motor_Create(&right_motor, &htim3,
                  TIM_CHANNEL_2,                          // PWM通道
-                 GPIOE, GPIO_PIN_13,                     // IN1 GPIO
-                 GPIOE, GPIO_PIN_14,                     // IN2 GPIO
+                 GPIOA, GPIO_PIN_4,                     // IN1 GPIO
+                 GPIOA, GPIO_PIN_5,                     // IN2 GPIO
                  1);                                     // 正装/反装
 }
 
@@ -148,9 +148,12 @@ Motor_Stop(&right_motor);
 ```
 TB6612模块        STM32
 -----------      -----------
-PWMA      <---   TIM1_CH1 (PWM输出)
-AIN1      <---   PE9 (GPIO输出)
-AIN2      <---   PE11 (GPIO输出)
+PWMA      <---   PA6 / TIM3_CH1 (PWM 输出)
+AIN1      <---   PA2 (GPIO 输出)
+AIN2      <---   PA3 (GPIO 输出)
+PWMB      <---   PA7 / TIM3_CH2 (PWM 输出)
+BIN1      <---   PA4 (GPIO 输出)
+BIN2      <---   PA5 (GPIO 输出)
 STBY      --->   VCC (直接接3.3V/5V)
 GND       --->   GND
 VM        --->   电机电源+

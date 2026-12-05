@@ -17,7 +17,7 @@
 #define MOTION_OUTER_PPS    30.0f   // 空地测试画圆外轮默认目标轮速 (pps)
 #define MOTION_PIVOT_PPS    20.0f   // 单轮定点转弯外轮目标轮速 (pps)
 #define MOTION_MAX_PPS      100.0f  // 运动原语允许输出的最大目标轮速上限 (pps)
-#define SPIN_PWM            30.0f   // 原地一正一反掉头使用的对称开环 PWM 幅值
+#define SPIN_PWM            55.0f   // 原地掉头的对称开环占空比 (%)，实车试跑初值
 #define MOTION_TIMEOUT_MS   20000U  // 单个运动原语总超时保护 (20 秒)
 #define MOTION_STALL_MS     2500U   // 有效进度停滞看门狗超时 (2.5 秒无进展即制动)
 

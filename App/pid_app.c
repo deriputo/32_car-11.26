@@ -194,11 +194,11 @@ void PID_Task(void)
     bool speed_loop = false;
     MotionOutput motion = {0};
     // 按当前顶层模式分发控制权：
-    //   1) AUTO1 / AUTO2：交由赛道任务状态机决定循迹、盲跑原语或停车；
+    //   1) AUTO1：交由赛道任务状态机决定循迹、盲跑原语或停车；
     //   2) IDLE + 测试动作：执行空地标定原语 (TEST,STR/ARC/TURN/SPIN)；
     //   3) RC 前进：走速度闭环（后退/原地转向在 sys_app.c 直接开环驱动）；
     //   4) 其他（IDLE 待命 / ESTOP 急停）：清空控制器保持制动。
-    if ((mode == SYS_MODE_AUTO1 || mode == SYS_MODE_AUTO2) && !BT_StopPending()) {
+    if (mode == SYS_MODE_AUTO1 && !BT_StopPending()) {
         uint8_t mask = control.sensors;
         if (LINE_SENSOR_ORDER_REVERSED) {
             mask = ((mask & 1U) << 3) | ((mask & 2U) << 1) |
@@ -208,10 +208,9 @@ void PID_Task(void)
             .left = sample.left_count, .right = sample.right_count,
             .periods = interval.periods,
             .wheel_pulses = interval.left_pulses != 0U || interval.right_pulses != 0U,
-            .mask = mask, .detected = control.detected, .line_error = control.line_error,
+            .mask = mask, .line_error = control.line_error,
         };
-        const MissionOutput output = mode == SYS_MODE_AUTO1 ?
-            MISSION_UpdateAuto1(&input) : MISSION_UpdateAuto2(&input);
+        const MissionOutput output = MISSION_UpdateAuto1(&input);
         if (output.reset_steering) {
             pid_reset(&steering_pid);
             // 用捕线当拍的误差初始化微分项，保留轮速内环历史。
@@ -230,12 +229,14 @@ void PID_Task(void)
             break;
         case MISSION_BRAKE:
             PID_ResetControllers();
+            motion.direct_pwm = true; // 本拍通过成对写入出口施加零驱动。
             break;
         }
     } else if (mode == SYS_MODE_IDLE && MOTION_IsActive() && !BT_StopPending()) {
         motion = MOTION_Update(sample.left_count, sample.right_count, control.sensors);
         if (!MOTION_IsActive()) {
             PID_ResetControllers();
+            motion = (MotionOutput){.direct_pwm = true};
             const MotionResult result = MOTION_GetResult();
             BT_MotionStatus(result == MOTION_TIMEOUT ? "TIMEOUT" :
                             result == MOTION_LINE ? "LINE" :
@@ -250,6 +251,7 @@ void PID_Task(void)
         speed_loop = true;
     } else {
         PID_ResetControllers();
+        motion.direct_pwm = mode != SYS_MODE_RC; // 遥控开环输出由 SYS_Task 管理。
     }
 
     // 内环比较每个轮子的目标和实测速度，分别给左右电机输出驱动指令。

@@ -1,6 +1,8 @@
 #ifndef BT_APP_H
 #define BT_APP_H
 
+#include "led_app.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -60,7 +62,7 @@ typedef enum {
     BT_CMD_RIGHT,
     BT_CMD_RC_STOP,
     BT_CMD_HEARTBEAT,
-    BT_CMD_LED_TEST, BT_CMD_SPEED, BT_CMD_STR, BT_CMD_ARC, BT_CMD_TURN, BT_CMD_SPIN, BT_CMD_TEST_TASK
+    BT_CMD_LED_TEST, BT_CMD_SPEED, BT_CMD_STR, BT_CMD_ARC, BT_CMD_TURN, BT_CMD_SPIN, BT_CMD_TEST_TASK, BT_CMD_TEST_STAGE
 } BtCommandKind;
 
 typedef struct {
@@ -73,14 +75,17 @@ typedef struct {
 /* 蓝牙对外 API：初始化、各类状态上报、指令出队、急停互斥写入左右轮驱动 */
 void BT_Init(void);
 void BT_MotionStatus(const char *status);       // 空地测试原语结束回报：$ACK,MOTION,<DONE/LINE/TIMEOUT/FAULT>
-void BT_Auto1Stage(uint8_t stage);              // 第一段阶段切换回报：$ACK,STG1,<编号>
+void BT_Auto1Stage(uint8_t stage);              // 单圈阶段切换回报：$ACK,STG1,<编号>
 void BT_TaskCode(uint8_t code);                 // 锁定任务码回报：$ACK,TASK,<1/2>
-void BT_Auto1Status(const char *status);        // 第一段终态回报：$ACK,AUTO1,<DONE/FAULT>
+void BT_Auto1Status(const char *status);        // 单圈当前实现的终态回报：$ACK,AUTO1,<DONE/FAULT>
 void BT_Auto2Stage(uint8_t stage);              // 第二段阶段切换回报：$ACK,STG2,<编号>
 void BT_Auto2Status(const char *status);        // 第二段终态回报：$ACK,AUTO2,<DONE/FAULT>
 bool BT_ReadCommand(BtCommand *command);        // 从接收队列取出一条指令（急停优先插队）
 bool BT_StopPending(void);                      // 查询是否已触发待处理的急停
 bool BT_ApplyDrive(float left, float right);    // 屏蔽低优先级 UART 中断后成对写左右轮，防急停覆盖
+// 灯光与急停共用串口临界区，防止主循环覆盖中断里的灭灯。
+void BT_SetLedPattern(LedPattern pattern);
+void BT_ServiceLed(void);
 void BT_SendAck(const BtCommand *command);      // 回复指令确认帧 $ACK,...
 void BT_ReportControl(const BtControlSample *sample); // 20ms 控制周期结束时做故障诊断并按分频上报 $TEL
 

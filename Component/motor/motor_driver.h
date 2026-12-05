@@ -35,7 +35,7 @@
  * - STBY引脚直接接VCC（用户硬件配置）
  *
  * 使用示例：
- * Motor_Create(&motor, &htim1, ...);
+ * Motor_Create(&motor, &htim3, ...);
  * Motor_SetSpeed(&motor, 50.0f);  // 设置50%速度，实际获得50%转速
  *
  ******************************************************************************
@@ -110,7 +110,7 @@ typedef struct {
  *
  * 1. 基本使用流程：
  *    Motor_t motor;
- *    Motor_Create(&motor, &htim1, ...);     // 创建电机实体
+ *    Motor_Create(&motor, &htim3, ...);     // 创建电机实体
  *    Motor_SetSpeed(&motor, speed);         // 设置速度
  *
  * 2. 控制原理：

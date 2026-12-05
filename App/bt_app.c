@@ -71,6 +71,7 @@ static const char *const command_names[] = {
     [BT_CMD_ARC] = "TEST,ARC", [BT_CMD_TURN] = "TEST,TURN",
     [BT_CMD_SPIN] = "TEST,SPIN",
     [BT_CMD_TEST_TASK] = "TEST,TASK,",
+    [BT_CMD_TEST_STAGE] = "TEST,STAGE,",
     [BT_CMD_STOP] = "STOP",
     [BT_CMD_MODE_IDLE] = "MODE,IDLE",
     [BT_CMD_MODE_RC] = "MODE,RC",
@@ -163,6 +164,7 @@ static void publish_command(BtCommandKind kind, uint16_t a, uint16_t b, char dir
         stop_pending = true;
         rx_tail = rx_head;
         motor_break();
+        LED_SetPattern(LED_OFF);
         return;
     }
 
@@ -214,6 +216,10 @@ static void parse_test(const char *p)
         p += 10;
         kind = BT_CMD_TEST_TASK;
         if (!number(&p, 2, 0, &a)) return;
+    } else if (!strncmp(p, "TEST,STAGE,", 11)) {
+        p += 11;
+        kind = BT_CMD_TEST_STAGE;
+        if (!number(&p, UINT8_MAX, 0, &a)) return;
     } else if (!strncmp(p, "TEST,SPIN,", 10)) {
         p += 10;
         kind = BT_CMD_SPIN;
@@ -299,6 +305,20 @@ bool BT_ApplyDrive(float left, float right)
     }
     unlock_uart(saved);
     return allowed;
+}
+
+void BT_SetLedPattern(LedPattern pattern)
+{
+    const uint32_t saved = lock_uart();
+    if (!stop_pending) LED_SetPattern(pattern);
+    unlock_uart(saved);
+}
+
+void BT_ServiceLed(void)
+{
+    const uint32_t saved = lock_uart();
+    if (!stop_pending) LED_Task();
+    unlock_uart(saved);
 }
 
 /* 供主循环 SYS_Task() 消费一条已解析指令（急停优先出队，自动跳过已过时的旧方向指令） */
@@ -480,7 +500,8 @@ void BT_SendAck(const BtCommand *command)
     frame.length = 0;
     put_text(&frame, "$ACK,");
     put_text(&frame, command_names[command->kind]);
-    if (command->kind == BT_CMD_LED_TEST || command->kind == BT_CMD_TEST_TASK) {
+    if (command->kind == BT_CMD_LED_TEST || command->kind == BT_CMD_TEST_TASK ||
+        command->kind == BT_CMD_TEST_STAGE) {
         put_uint(&frame, command->args[0]);
     }
     // 优先于遥测使用预留空间。队列彻底满时直接丢弃确认，控制动作不受影响。

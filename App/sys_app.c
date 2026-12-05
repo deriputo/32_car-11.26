@@ -10,8 +10,9 @@
 
 /* 遥控看门狗超时时长 & 三档调速表（RC,SPD,1/2/3 分别对应慢/中/快） */
 #define RC_TIMEOUT_MS 400U
-static const float gear_pps[] = {25, 45, 70};  // 遥控前进(RC,F)使用的速度内环目标值 (pps)
-static const float gear_pwm[] = {25, 35, 45};  // 遥控后退/原地转向使用的开环 PWM 幅值
+static const float gear_pps[] = {25.0f, 45.0f, 70.0f};  // 遥控前进的闭环目标轮速 (pps)
+// 实车 35% 无法起步，后退与原地转向使用以下开环占空比初值。
+static const float gear_pwm[] = {50.0f, 60.0f, 70.0f};
 static unsigned gear = 1;                      // 默认中档 (索引 1)
 static BtCommandKind direction = BT_CMD_RC_STOP;
 
@@ -40,17 +41,15 @@ static void brake(void)
 static void enter_mode(SysMode next, uint32_t now)
 {
     brake();
-    LED_SetPattern(LED_OFF);
+    BT_SetLedPattern(LED_OFF);
     if (mode == SYS_MODE_AUTO1) MISSION_CancelAuto1();
-    else if (mode == SYS_MODE_AUTO2) MISSION_CancelAuto2();
     else MOTION_Abort();
     mode = next;
     link_lost = false;
     neutral_required = false;
     last_rc_ms = now;
     if (mode == SYS_MODE_AUTO1) MISSION_StartAuto1();
-    if (mode == SYS_MODE_AUTO2) MISSION_StartAuto2();
-    if (mode == SYS_MODE_RC) LED_SetPattern(LED_BOTH_ON);
+    if (mode == SYS_MODE_RC) BT_SetLedPattern(LED_BOTH_ON);
 }
 
 void SYS_Init(void)
@@ -76,7 +75,7 @@ static void check_watchdog(uint32_t now)
         brake();
         link_lost = true;
         neutral_required = true;
-        LED_SetPattern(LED_LINK_LOST);
+        BT_SetLedPattern(LED_LINK_LOST);
     }
 }
 
@@ -96,7 +95,7 @@ static void handle_remote(const BtCommand *command, uint32_t now)
     last_rc_ms = command->ms;
     if (link_lost) {
         link_lost = false;
-        LED_SetPattern(LED_BOTH_ON);
+        BT_SetLedPattern(LED_BOTH_ON);
     }
     if (command->kind == BT_CMD_HEARTBEAT || command->kind == BT_CMD_RC_STOP) {
         // 先收到中立指令才能重新起步，避免断连前持续重发的方向自动恢复。
@@ -156,6 +155,10 @@ void SYS_Task(void)
         case BT_CMD_MODE_AUTO2:
             enter_mode(SYS_MODE_AUTO2, now);
             break;
+        case BT_CMD_TEST_STAGE:
+            if (mode != SYS_MODE_IDLE || MOTION_IsActive() ||
+                !MISSION_SelectStartStage(command.args[0])) continue;
+            break;
         case BT_CMD_TEST_TASK:
             if (mode != SYS_MODE_IDLE || MOTION_IsActive()) continue;
             saved_task_code = command.args[0];
@@ -182,7 +185,7 @@ void SYS_Task(void)
             if (mode != SYS_MODE_IDLE || command.args[0] >= LED_PATTERN_COUNT) {
                 continue;
             }
-            LED_SetPattern((LedPattern)command.args[0]);
+            BT_SetLedPattern((LedPattern)command.args[0]);
             break;
         default:
             handle_remote(&command, now);
