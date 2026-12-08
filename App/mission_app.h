@@ -4,25 +4,34 @@
 #include "motion_app.h"
 
 /* 新赛题考核项 1～10。距离为车体中心行程，以下均为上车标定初值。 */
-#define START_MIN_DASH_CM          55.0f   // 发车到首个直线缺口的监听门槛
-#define DASH_REARM_CM               5.0f   // 捕回第一条虚线后，到再次允许跨缺口的距离
-#define DASH_MAX_CM                20.0f   // 单个直线缺口搜线距离上限
-#define DASH_BLIND_CM               1.0f   // 距刚离开的线边至少这么远才允许捕线
-#define DASH_STRAIGHT_PPS          30.0f
-#define S_CURVE_MIN_CM             90.0f   // 通过第二个直线缺口后，相对 S 弯起点的里程
-#define TASK_CODE_WINDOW_CM        25.0f   // 从首个确认的外侧上升沿起算
-#define TASK_SEARCH_MAX_CM         40.0f   // 进入任务码阶段后，找不到首列则停车
+#define CENTER_WHITE_MAX_CM        30.0f
+#define CENTER_WHITE_MAX_MS        1500U
+#define CENTER_WHITE_PPS           50.0f   // 与外环巡航目标一致
+#define LAUNCH_WHITE_PPS           25.0f
+#define LAUNCH_PROBE_OUTER_PPS     28.0f
+#define LAUNCH_PROBE_INNER_PPS     16.0f
+#define LAUNCH_STRAIGHT_CM          2.0f
+#define LAUNCH_SWEEP_R_CM           3.0f
+#define LAUNCH_SWEEP_L_CM           6.0f
+#define LAUNCH_WHITE_MAX_CM        15.0f
+#define LAUNCH_WHITE_MAX_MS        1500U
+#define START_TO_S_CURVE_CM       115.0f   // 跨过底边虚线后，见黑切段
+#define S_CURVE_MIN_CM             80.0f
+#define TASK_CLEAR_WHITE_CM         4.5f   // 从次列下降沿首拍起算
+#define TASK_CODE_WINDOW_CM        25.0f   // 两列确认上升沿之间的最大距离
+#define TASK_SEARCH_MAX_CM         75.0f   // 进入任务码阶段后，找不到首列则停车
 #define TASK_CODE_MARGIN_CM        10.0f   // 窗口结束时仍压线，允许走出的额外距离
-#define TASK_STRIPE_TICKS           2U     // 左右各自独立确认上升沿和下降沿
-#define TASK_STRIPE_PPS            35.0f
+#define TASK_STRIPE_TICKS           2U     // 横带进入和离开均需连续确认
+#define TASK_STRIPE_PPS            30.0f
 
 #define TASK_TO_CURVE_CM            5.0f   // 离开任务码后，到允许第一个圆弧缺口的距离
 #define CURVE_DASH_TURN_RIGHT     false   // 附图从底边向东进入，逆时针左转
 #define CURVE_DASH_RADIUS_CM       40.0f   // 车体中心的圆弧半径
-#define CURVE_DASH_GAP_MAX_DEG     32.0f   // 单个弧形缺口的转角上限
+#define CURVE_DASH_GAP_MAX_DEG     42.0f   // 单个弧形缺口的转角上限
 #define CURVE_DASH_BLIND_DEG        5.0f
 #define CURVE_DASH_OUTER_PPS       30.0f
-#define CURVE_DASH_MIN_GAPS          5U
+#define CURVE_SIGN_ARM_DEG        140.0f
+#define CURVE_ARC_STOP_DEG        175.0f
 #define CURVE_DASH_MIN_TOTAL_CM   100.0f   // 计入跨弧形缺口的有效行程
 #define CURVE_DASH_EXIT_SOLID_CM   18.0f   // 必须长于赛道上单段弧形虚线
 
@@ -54,18 +63,22 @@
 
 /* 双横线、无迹环岛和斑马线。距离均从本路段入口起算。 */
 #define ISLAND1_MIN_CM             5.0f
-#define ISLAND2_MIN_CM            60.0f
+#define ISLAND2_MIN_CM            45.0f
 #define DOUBLE_LINE_TICKS            2U
 #define DOUBLE_LINE_MAX_GAP_CM    15.0f
 #define DOUBLE_LINE_PPS           30.0f
 #define ISLAND_ENTRY_CM            2.0f
 #define ISLAND_LEFT_RADIUS_CM     25.0f
 #define ISLAND_RIGHT_RADIUS_CM    25.0f
-#define ISLAND_RING_BLIND_DEG    300.0f
+#define ISLAND_RING_BLIND_DEG    330.0f
 #define ISLAND_RING_MAX_DEG      375.0f
 #define ISLAND_RING_OUTER_PPS     30.0f
 #define ISLAND_MID_ALIGN_CM        4.0f
-#define FINISH_MIN_CM             35.0f
+#define ISLAND_ALIGN_PROBE_CM      6.0f
+#define ISLAND_ALIGN_RECENTER_CM   2.0f
+#define ISLAND_ALIGN_MAX_CM       15.0f
+#define ISLAND_ALIGN_MAX_MS       1200U
+#define FINISH_MIN_CM             25.0f
 #define ZEBRA_ENTRY_TICKS            2U
 #define FINISH_CROSS_CM           14.0f
 #define FINISH_CROSS_PPS          30.0f

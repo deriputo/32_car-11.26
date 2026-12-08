@@ -173,7 +173,7 @@ class Monitor(Qt.QMainWindow):
             ("左灯", "LED,TEST,3"), ("右灯", "LED,TEST,4"), ("双闪", "LED,TEST,5"),
             ("直行50", "TEST,STR,50"), ("掉头180", "TEST,SPIN,180"),
             ("左圆25", "TEST,ARC,L,25,360"), ("右圆25", "TEST,ARC,R,25,360"),
-            ("任务码1", "TEST,TASK,1"), ("任务码2", "TEST,TASK,2"),
+            ("任务码1（遮左）", "TEST,TASK,1"), ("任务码2（遮右）", "TEST,TASK,2"),
         ):
             button = self._button(label, lambda checked=False, cmd=command: self._send(cmd))
             button.setToolTip(command)
@@ -319,8 +319,8 @@ class Monitor(Qt.QMainWindow):
             self.remote_enabled = command == "MODE,RC"
             self._update_controls()
         messages = {
-            "TASK,1": "识别到任务码 1（遮挡）", "TASK,2": "识别到任务码 2（无遮挡）",
-            "TEST,TASK,1": "已预设任务码 1", "TEST,TASK,2": "已预设任务码 2",
+            "TASK,1": "识别到任务码 1（遮左·先粗后细）", "TASK,2": "识别到任务码 2（遮右·先细后粗）",
+            "TEST,TASK,1": "已预设任务码 1（遮左）", "TEST,TASK,2": "已预设任务码 2（遮右）",
             "MOTION,DONE": "标定动作完成", "MOTION,LINE": "标定动作已捕线",
             "MOTION,TIMEOUT": "标定动作超时停车", "MOTION,FAULT": "标定动作故障停车",
             "AUTO1,DONE": "全圈完成并停车", "AUTO1,FAULT": "自主运行故障停车",

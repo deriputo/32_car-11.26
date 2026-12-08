@@ -29,7 +29,7 @@ python -m venv .venv
 | <code>MODE,RC</code> | 双灯常亮并停车，等待方向。 |
 | <code>MODE,AUTO1</code> | 双灯熄灭，启动新版自主赛道，默认从 S 发车。 |
 | <code>MODE,AUTO2</code> | 停车预留模式。 |
-| <code>TEST,TASK,1</code> / <code>TEST,TASK,2</code> | 待命且没有标定动作时设置任务码，仅供独立试跑第二段。 |
+| <code>TEST,TASK,1</code> / <code>TEST,TASK,2</code> | 待命且没有标定动作时预设任务码 1（遮左）或 2（遮右），用于独立试跑环岛。 |
 | <code>RC,F</code> / <code>RC,B</code> | 遥控模式下前进／后退。 |
 | <code>RC,L</code> / <code>RC,R</code> | 遥控模式下原地左转／右转，两轮反向。 |
 | <code>RC,S</code> | 遥控模式下松手刹车。 |
@@ -70,7 +70,7 @@ python -m venv .venv
 停稳、闪灯、越标找直角、对轴、单轮转弯捕线。
 27～31 和 32～36 分别为两处环岛：找双横线、越线、首环、中心线对齐、次环。
 37～40 依次为寻找斑马线、定距越线、停稳、终点双闪。随后上报 7 和一次 `ACK,AUTO1,DONE`。
-`ACK,TASK,1` 表示遮挡右侧短线，`ACK,TASK,2` 表示不遮挡。
+`ACK,TASK,1` 表示识别到任务码 1（遮左·先粗后细），`ACK,TASK,2` 表示识别到任务码 2（遮右·先细后粗）。
 
 待命且无标定动作时，可发送 `TEST,STAGE,<n>`，其中 `n` 可为
 1、3、4、5、9、15、21、27、32 或 37。把车摆在相应的入口实线上，转向单测时要给预设的
