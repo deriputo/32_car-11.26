@@ -35,7 +35,7 @@
 #define CURVE_DASH_RECOVER_RADIUS_CM  20.0f   // 偏出圆外侧时的紧半径内切弧
 #define CURVE_DASH_RECOVER_MAX_DEG    90.0f   // 紧半径内切弧的最大搜线转角
 #define CURVE_DASH_BLIND_DEG        0.0f
-#define CURVE_SPEED_SCALE           0.75f
+#define CURVE_SPEED_SCALE           0.85f
 #define CURVE_DASH_OUTER_PPS       (30.0f * CURVE_SPEED_SCALE)
 #define CURVE_SIGN_ARM_DEG        140.0f
 #define CURVE_ARC_STOP_DEG        205.0f
@@ -58,10 +58,10 @@
 #define SETTLE_MS                   200U
 #define SETTLE_TIMEOUT_MS          3000U
 #define TURN_SIGN_TICKS               2U
-#define SIGN_CLEAR_CM               8.0f
-#define SIGN_CLEAR_MAX_CM          16.0f   // 超过此距离仍未见中心线，停车报故障
+#define SIGN_CLEAR_CM              12.0f
+#define SIGN_CLEAR_MAX_CM          20.0f   // 超过此距离仍未见中心线，停车报故障
 #define SIGN_CRUISE_PPS            25.0f
-#define SIGN_CLEAR_PPS             30.0f
+#define SIGN_CLEAR_PPS             38.0f
 #define RIGHT_SIGN_AFTER_CURVE_CM   5.0f
 #define LEFT1_SIGN_AFTER_TURN_CM    5.0f
 #define LEFT2_SIGN_AFTER_TURN_CM    5.0f
@@ -72,7 +72,7 @@
 #define LEFT_90_MASK_NARROW         0x03U
 #define CORNER_90_TICKS               2U
 #define CORNER_90_ADVANCE_CM        2.0f
-#define CORNER_90_ADVANCE_PPS      20.0f
+#define CORNER_90_ADVANCE_PPS      28.0f
 #define CORNER_90_MAX_DEG         145.0f
 #define CORNER_90_MIN_BLIND_DEG    65.0f
 
@@ -81,14 +81,14 @@
 #define ISLAND2_MIN_CM           120.0f
 #define DOUBLE_LINE_TICKS            2U
 #define DOUBLE_LINE_MAX_GAP_CM    15.0f
-#define DOUBLE_LINE_PPS           30.0f
+#define DOUBLE_LINE_PPS           36.0f
 #define ISLAND_ENTRY_CM            2.0f
-#define ISLAND_LEFT_RADIUS_CM     20.0f
-#define ISLAND_RIGHT_RADIUS_CM    20.0f
+#define ISLAND_LEFT_RADIUS_CM     13.0f
+#define ISLAND_RIGHT_RADIUS_CM    13.0f
 #define ISLAND_RING_BLIND_DEG    318.0f
 #define ISLAND_RING_CAPTURE_TICKS   3U
 #define ISLAND_RING_MAX_DEG      375.0f
-#define ISLAND_RING_OUTER_PPS     30.0f
+#define ISLAND_RING_OUTER_PPS     45.0f
 #define ISLAND_MID_ALIGN_CM        5.0f
 #define ISLAND_EXIT_CALM_CM       20.0f
 #define ISLAND_ALIGN_PROBE_CM      6.0f
@@ -98,7 +98,7 @@
 #define FINISH_MIN_CM             42.0f
 #define ZEBRA_ENTRY_TICKS            2U
 #define FINISH_CROSS_CM           18.0f
-#define FINISH_CROSS_PPS          30.0f
+#define FINISH_CROSS_PPS          36.0f
 
 /* 数值直接用于 STG1。每处转向的六个连续编号按相同的动作顺序排列。 */
 typedef enum {
