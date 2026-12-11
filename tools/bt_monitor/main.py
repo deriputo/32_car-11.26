@@ -319,7 +319,7 @@ class Monitor(Qt.QMainWindow):
             self.remote_enabled = command == "MODE,RC"
             self._update_controls()
         messages = {
-            "TASK,1": "识别到任务码 1（遮左·先粗后细）", "TASK,2": "识别到任务码 2（遮右·先细后粗）",
+            "TASK,1": "识别到任务码 1（遮左·先细后粗）", "TASK,2": "识别到任务码 2（遮右·先粗后细）",
             "TEST,TASK,1": "已预设任务码 1（遮左）", "TEST,TASK,2": "已预设任务码 2（遮右）",
             "MOTION,DONE": "标定动作完成", "MOTION,LINE": "标定动作已捕线",
             "MOTION,TIMEOUT": "标定动作超时停车", "MOTION,FAULT": "标定动作故障停车",
