@@ -13,22 +13,22 @@
 // 每次采样间隔为 20 ms。正常更新时，5 次采样覆盖约 100 ms。
 #define SPEED_WINDOW_SIZE 5U
 // 速度目标以脉冲/秒为单位，基础速度是左右轮目标的平均值。
-#define CRUISE_SPEED_PPS 50.0f
+#define CRUISE_SPEED_PPS 35.0f
 #define MAX_TARGET_SPEED_PPS 100.0f
 // 外环把偏线误差换成轮速修正量。比例项和微分项用于循迹，积分关闭。
-#define STEERING_KP 12.0f
+#define STEERING_KP 9.0f
 #define STEERING_KI 0.0f
-#define STEERING_KD 4.0f
-#define STEERING_SLOWDOWN_K 4.0f  // 每单位偏差减少的 pps，设 0 关闭
-// 实车电路输出高电平表示黑线；light[0] 在最左，接线镜像时可反转误差。
-#define LINE_ACTIVE_LEVEL 1U
+#define STEERING_KD 7.0f
+#define STEERING_SLOWDOWN_K 5.0f  // 每单位偏差减少的 pps，设 0 关闭
+// 低电平表示黑线。从左到右依次为 light[0]（PB3）到 light[3]（PA12）。
+#define LINE_ACTIVE_LEVEL 0U
 #define LINE_SENSOR_ORDER_REVERSED 0U
 
 float target_left = 0.0f;
 float target_right = 0.0f;
-// 内环输出范围是 0～70。目标为零时由电机驱动执行制动。
-#define V_L_MAX 70
-#define V_R_MAX 70
+// 内环输出范围是 0～90。目标为零时由电机驱动执行制动。
+#define V_L_MAX 90
+#define V_R_MAX 90
 #define V_L_MIN 0
 #define V_R_MIN 0
 
@@ -99,12 +99,17 @@ static bool read_line_error(BtControlSample *control)
 
 static float update_wheel(PID_T *pid, float target, float speed)
 {
-    // 停车时清除该轮 PID 的历史误差，恢复行驶时从零开始计算。
+    // 零目标制动，并清除该轮 PID 的历史状态。
     if (target <= 0.0f) {
         pid_reset(pid);
         return 0.0f;
     }
 
+    // 重新驱动时预载积分 PWM，帮助刚解刹的车轮克服静摩擦。
+    if (pid->integral == 0.0f && pid->out == 0.0f && pid->ki > 0.0f) {
+        const float preload_pwm = fminf(pid->out_max, fminf(26.0f, 0.9f * target));
+        pid->integral = preload_pwm / pid->ki;
+    }
     pid_set_target(pid, target);
     return pid_calculate_positional(pid, speed);
 }
@@ -140,16 +145,17 @@ void PID_ResetControllers(void)
     target_right = 0.0f;
 }
 
-static float track_targets(const BtControlSample *control, bool line_valid)
+static float track_targets(const BtControlSample *control, bool line_valid, float cruise_pps)
 {
+    const float cruise = cruise_pps > 0.0f ? cruise_pps : CRUISE_SPEED_PPS;
     if (!line_valid) {
         // 全白防抖期间保留最近一次循迹目标。路段超时由任务状态机处理。
-        if (control->detected == 4U) target_left = target_right = CRUISE_SPEED_PPS;
+        if (control->detected == 4U) target_left = target_right = cruise;
         return 0.0f;
     }
 
     float turn = pid_calculate_positional(&steering_pid, -control->line_error);
-    const float base = fmaxf(0, CRUISE_SPEED_PPS - STEERING_SLOWDOWN_K * fabsf(control->line_error));
+    const float base = fmaxf(0.0f, cruise - STEERING_SLOWDOWN_K * fabsf(control->line_error));
     const float limit = fminf(base, MAX_TARGET_SPEED_PPS - base);
     turn = fminf(limit, fmaxf(-limit, turn));
     target_left = base + turn;
@@ -218,7 +224,7 @@ void PID_Task(void)
         }
         switch (output.drive) {
         case MISSION_TRACK:
-            control.turn = track_targets(&control, line_valid);
+            control.turn = track_targets(&control, line_valid, output.cruise_pps);
             speed_loop = true;
             break;
         case MISSION_WHEELS:

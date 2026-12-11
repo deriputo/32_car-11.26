@@ -9,7 +9,7 @@
 #endif
 
 #ifndef TURN_LED_SWAP_LR
-#define TURN_LED_SWAP_LR 0U  // 0: PC14=左灯, PC15=右灯；1: 左右互换
+#define TURN_LED_SWAP_LR 1U  // 0: PC14=左灯, PC15=右灯；1: 左右互换
 #endif
 
 /* 赛题规定的 8 种非阻塞灯光模式（由 HAL_GetTick 驱动，绝不阻塞急停） */

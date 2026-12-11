@@ -7,8 +7,8 @@ uint8_t light[4];
  */
 void light_read(void)
 {
-    light[0] = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4);
-    light[1] = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3);
+    light[0] = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3);
+    light[1] = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4);
     light[2] = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_15);
     light[3] = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_12);
   

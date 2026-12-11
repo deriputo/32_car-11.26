@@ -15,7 +15,7 @@
 #define MOTION_SYNC_K       1.5f    // 左右轮位移同步纠偏增益（脉冲差 -> 目标速度修正）
 #define MOTION_STRAIGHT_PPS 30.0f   // 空地测试直行默认目标轮速 (pps)
 #define MOTION_OUTER_PPS    30.0f   // 空地测试画圆外轮默认目标轮速 (pps)
-#define MOTION_PIVOT_PPS    20.0f   // 单轮定点转弯外轮目标轮速 (pps)
+#define MOTION_PIVOT_PPS    28.0f   // 单轮定点转弯外轮目标轮速 (pps)
 #define MOTION_MAX_PPS      100.0f  // 运动原语允许输出的最大目标轮速上限 (pps)
 #define SPIN_PWM            55.0f   // 原地掉头的对称开环占空比 (%)，实车试跑初值
 #define MOTION_TIMEOUT_MS   20000U  // 单个运动原语总超时保护 (20 秒)

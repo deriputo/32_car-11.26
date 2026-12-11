@@ -7,11 +7,13 @@
 
 typedef struct {
     bool on_bar, held, off_center_exit;
+    uint32_t col1_l, col1_r;
     uint32_t edge_ms, col1_end_ms, bar2_end_l, bar2_end_r, bar2_end_ms;
     uint8_t completed, streak;
     uint32_t ticks, edge_l, edge_r, edge_ticks;
-    uint32_t bar_l, bar_r, bar_ticks, width_pulses[2], width_ticks[2];
-    float edge_cm;
+    uint32_t bar_l, bar_r, bar_start_tick, width_pulses[2], width_ticks[2];
+    uint32_t bar_ticks[2], full_ticks[2];
+    float edge_cm, col1_search_cm;
 } TaskReader;
 
 typedef enum {
@@ -34,6 +36,8 @@ static struct {
     enum { SEEK_FIRST, LEAVE_FIRST, SEEK_SECOND, SKIP_STRIPE } bars;
     float first_bar_cm;
     uint32_t first_bar_ms;
+    bool bar_syncing;
+    uint32_t bar_sync_l, bar_sync_r;
     MissionState state;
     bool needs_origin;
     uint32_t mark_l, mark_r;
@@ -42,8 +46,11 @@ static struct {
     uint32_t recovery_l, recovery_r;
     uint32_t solid_l, solid_r;
     bool recovering, solid_active, arc_stopped, right_sign_armed;
+    bool curve_arc_tightened;
     uint8_t curve_sign_streak, sign_clear_white_ticks;
     enum { ALIGN_TRACK, ALIGN_PROBE, ALIGN_RECENTER } align;
+    bool align_probe_left;
+    uint8_t ring_line_streak;
     uint32_t align_started_ms, align_ref_l, align_ref_r;
     uint32_t settle_started_ms, quiet_since_ms;
     bool sign_center_seen, sign_holding_straight, corner_candidate;
@@ -58,14 +65,19 @@ static const MissionOutput stopped = {.drive = MISSION_BRAKE};
 
 static void transition(MissionState state)
 {
-    if (state == TRK_CURVE_DASH && mission.state != TRK_CROSS_CURVE_GAP) {
+    if ((state == TRK_CURVE_DASH && mission.state != TRK_CROSS_CURVE_GAP) ||
+        (state == TRK_CROSS_CURVE_GAP && mission.state != TRK_CURVE_DASH)) {
         mission.curve_sign_streak = 0U;
         mission.arc_stopped = mission.solid_active = false;
     }
     mission.gliding = false;
     mission.state = state;
     mission.task = (TaskReader){0};
+    mission.curve_arc_tightened = false;
     mission.bars = SEEK_FIRST;
+    mission.bar_syncing = false;
+    mission.align_probe_left = false;
+    mission.ring_line_streak = 0U;
     mission.white_ticks = 0U;
     mission.last_mask = 0U;
     mission.corner_candidate = false;
@@ -151,6 +163,11 @@ static bool side_pattern(uint8_t mask)
     return mask == 0x03U || mask == 0x07U || mask == 0x0CU || mask == 0x0EU;
 }
 
+static bool is_bar_mask(uint8_t mask)
+{
+    return (mask & ((mask >> 2) | (mask >> 3))) != 0U;
+}
+
 static bool is_plain_center(uint8_t mask)
 {
     return mask == 2U || mask == 4U || mask == 6U;
@@ -161,9 +178,52 @@ static bool was_centered(void)
     return is_plain_center(mission.last_mask);
 }
 
+static bool is_dashed_stage(void)
+{
+    return mission.state == TRK_START_TO_DASH || mission.state == TRK_CURVE_DASH;
+}
+
+static bool center_white_ready(void)
+{
+    return mission.gliding || mission.last_mask == 0x06U ||
+           (is_dashed_stage() && was_centered() && mission.white_ticks >= SINGLE_CENTER_WHITE_TICKS);
+}
+
 static MissionOutput wheel_targets(float left, float right)
 {
     return (MissionOutput){.drive = MISSION_WHEELS, .wheels = {.left = left, .right = right}};
+}
+
+static MissionOutput curve_track_wheels(uint8_t mask)
+{
+    float inner, outer;
+    switch (mask) {
+    case CURVE_DASH_TURN_RIGHT ? 0x08U : 0x01U:
+    case CURVE_DASH_TURN_RIGHT ? 0x0CU : 0x03U:
+        inner = 12.0f;
+        outer = 34.0f;
+        break;
+    case CURVE_DASH_TURN_RIGHT ? 0x04U : 0x02U:
+        inner = 19.0f;
+        outer = 32.0f;
+        break;
+    case CURVE_DASH_TURN_RIGHT ? 0x02U : 0x04U:
+        inner = 30.0f;
+        outer = 24.0f;
+        break;
+    case CURVE_DASH_TURN_RIGHT ? 0x01U : 0x08U:
+    case CURVE_DASH_TURN_RIGHT ? 0x03U : 0x0CU:
+        inner = 36.0f;
+        outer = 16.0f;
+        break;
+    default:
+        inner = 28.0f;
+        outer = 30.0f;
+        break;
+    }
+    inner *= CURVE_SPEED_SCALE;
+    outer *= CURVE_SPEED_SCALE;
+    return CURVE_DASH_TURN_RIGHT ? wheel_targets(outer, inner) : wheel_targets(inner, outer);
 }
 
 static MissionOutput synced_straight(const MissionSample *sample, float base_pps,
@@ -193,13 +253,14 @@ static MissionOutput white_straight(const MissionSample *sample, float pps)
     return synced_straight(sample, pps, mission.glide_l, mission.glide_r);
 }
 
-// 距离从右扫起点算。扫完后保持等速，直到碰线或触及本阶段硬上限。
-static MissionOutput probe(float cm)
+// 距离从首段扫线起点算。扫完后保持等速，直到碰线或触及本阶段硬上限。
+static MissionOutput probe_dir(float cm, bool left_first)
 {
-    if (cm < LAUNCH_SWEEP_R_CM) return wheel_targets(LAUNCH_PROBE_OUTER_PPS, LAUNCH_PROBE_INNER_PPS);
-    if (cm < LAUNCH_SWEEP_R_CM + LAUNCH_SWEEP_L_CM)
-        return wheel_targets(LAUNCH_PROBE_INNER_PPS, LAUNCH_PROBE_OUTER_PPS);
-    return wheel_targets(LAUNCH_WHITE_PPS, LAUNCH_WHITE_PPS);
+    if (cm >= LAUNCH_SWEEP_R_CM + LAUNCH_SWEEP_L_CM)
+        return wheel_targets(LAUNCH_WHITE_PPS, LAUNCH_WHITE_PPS);
+    const bool sweep_left = cm < LAUNCH_SWEEP_R_CM ? left_first : !left_first;
+    return sweep_left ? wheel_targets(LAUNCH_PROBE_INNER_PPS, LAUNCH_PROBE_OUTER_PPS)
+                      : wheel_targets(LAUNCH_PROBE_OUTER_PPS, LAUNCH_PROBE_INNER_PPS);
 }
 
 static MissionOutput launch_white(const MissionSample *sample)
@@ -210,14 +271,23 @@ static MissionOutput launch_white(const MissionSample *sample)
         return fault();
     if (cm < LAUNCH_STRAIGHT_CM)
         return synced_straight(sample, LAUNCH_WHITE_PPS, mission.glide_l, mission.glide_r);
-    return probe(cm - LAUNCH_STRAIGHT_CM);
+    return probe_dir(cm - LAUNCH_STRAIGHT_CM, false);
 }
 
 static MissionOutput step_motion(const MissionSample *sample)
 {
     const MotionOutput wheels = MOTION_Update(sample->left, sample->right, sample->mask);
     if (MOTION_IsActive()) return (MissionOutput){.drive = MISSION_WHEELS, .wheels = wheels};
-    if (MOTION_GetResult() != MOTION_LINE) return fault();
+    const MotionResult result = MOTION_GetResult();
+    if (result == MOTION_DONE && !mission.recovering &&
+        mission.state == TRK_CROSS_CURVE_GAP && !mission.curve_arc_tightened) {
+        mission.curve_arc_tightened = true;
+        if (!MOTION_StartArc(CURVE_DASH_TURN_RIGHT, CURVE_DASH_RECOVER_RADIUS_CM,
+                             CURVE_DASH_RECOVER_MAX_DEG, CURVE_DASH_OUTER_PPS,
+                             true, CURVE_DASH_BLIND_DEG)) return fault();
+        return step_motion(sample);
+    }
+    if (result != MOTION_LINE) return fault();
 
     if (mission.recovering) {
         // 从路线行程里扣掉救车时实际转过的两轮脉冲。
@@ -225,6 +295,16 @@ static MissionOutput step_motion(const MissionSample *sample)
         const uint32_t right = sample->right - mission.recovery_r;
         mission.mark_l += left;
         mission.mark_r += right;
+        if (mission.state == TRK_TASK_CODE && mission.task.completed == 1U) {
+            // 列间窗口也只计沿赛道前进的距离。
+            mission.task.col1_l += left;
+            mission.task.col1_r += right;
+        }
+        if (mission.state == TRK_ISLAND1_FIND || mission.state == TRK_ISLAND2_FIND) {
+            mission.bars = SEEK_FIRST;
+            mission.turn_streak = 0U;
+            mission.bar_syncing = false;
+        }
         mission.recovering = false;
         mission.white_ticks = 0U;
     } else {
@@ -233,17 +313,46 @@ static MissionOutput step_motion(const MissionSample *sample)
         mission.solid_l = sample->left;
         mission.solid_r = sample->right;
         transition(TRK_CURVE_DASH);
+        observe_line(sample);
+        return curve_track_wheels(sample->mask);
     }
     return reacquire(sample);
 }
 
+static float mission_cruise_pps(float cm)
+{
+    switch (mission.state) {
+    case TRK_TASK_CODE:
+        return TASK_CRUISE_PPS;
+    case TRK_RIGHT_FIND_SIGN:
+    case TRK_LEFT1_FIND_SIGN:
+    case TRK_LEFT2_FIND_SIGN:
+    case TRK_ISLAND1_ALIGN:
+    case TRK_ISLAND2_ALIGN:
+        return SIGN_CRUISE_PPS;
+    case TRK_ISLAND1_FIND:
+        return cm >= ISLAND1_MIN_CM ? SIGN_CRUISE_PPS : 0.0f;
+    case TRK_ISLAND2_FIND:
+        return cm < ISLAND_EXIT_CALM_CM || cm >= ISLAND2_MIN_CM ? SIGN_CRUISE_PPS : 0.0f;
+    case TRK_FIND_FINISH:
+        return cm < ISLAND_EXIT_CALM_CM || cm >= FINISH_MIN_CM ? SIGN_CRUISE_PPS : 0.0f;
+    default:
+        return 0.0f;
+    }
+}
+
 static MissionOutput track_or_recover(const MissionSample *sample)
 {
-    if (sample->mask == 0U && (was_centered() || mission.gliding))
-        return white_straight(sample, CENTER_WHITE_PPS);
+    if (sample->mask == 0U && center_white_ready()) {
+        const float cruise = mission_cruise_pps(distance_from(sample, mission.mark_l, mission.mark_r));
+        return white_straight(sample, cruise > 0.0f ? cruise : CENTER_WHITE_PPS);
+    }
     const bool has_side = mission.last_mask != 0U && mission.last_mask != 15U &&
         (side_pattern(mission.last_mask) || fabsf(mission.last_valid_error) >= 2.0f);
-    if (mission.white_ticks == LINE_LOST_TICKS && has_side) {
+    const bool solid_single_center = !is_dashed_stage() &&
+        (mission.last_mask == 0x02U || mission.last_mask == 0x04U);
+    const unsigned recover_ticks = solid_single_center ? SINGLE_SOLID_RECOVER_TICKS : LINE_LOST_TICKS;
+    if (mission.white_ticks == recover_ticks && (has_side || solid_single_center)) {
         if (!MOTION_StartTurn(mission.last_valid_error > 0.0f, CORNER_MAX_DEG,
                               false, true, CORNER_MIN_BLIND_DEG)) return fault();
         mission.recovery_l = sample->left;
@@ -251,7 +360,8 @@ static MissionOutput track_or_recover(const MissionSample *sample)
         mission.recovering = true;
         return step_motion(sample);
     }
-    return mission.white_ticks >= UNEXPECTED_WHITE_TICKS ? fault() : track(false);
+    if (!solid_single_center && mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
+    return track(false);
 }
 
 static MissionOutput equal_speed(float pps)
@@ -259,21 +369,66 @@ static MissionOutput equal_speed(float pps)
     return wheel_targets(pps, pps);
 }
 
+static MissionOutput start_curve_gap(const MissionSample *sample, bool drifted_outside)
+{
+    const float radius = drifted_outside ? CURVE_DASH_RECOVER_RADIUS_CM : CURVE_DASH_RADIUS_CM;
+    const float max_deg = drifted_outside ? CURVE_DASH_RECOVER_MAX_DEG : CURVE_DASH_GAP_MAX_DEG;
+    if (!MOTION_StartArc(CURVE_DASH_TURN_RIGHT, radius, max_deg,
+                         CURVE_DASH_OUTER_PPS, true, CURVE_DASH_BLIND_DEG)) return fault();
+    transition(TRK_CROSS_CURVE_GAP);
+    mission.curve_arc_tightened = drifted_outside;
+    return step_motion(sample);
+}
+
+static void report_task_code(uint8_t code)
+{
+    saved_task_code = code;
+    BT_TaskCode(code);
+}
+
+static MissionOutput task_fallback(const MissionSample *sample, bool cross_gap)
+{
+    report_task_code(TASK_FALLBACK_CODE);
+    mark(sample);
+    if (cross_gap) return start_curve_gap(sample, false);
+    transition(TRK_CURVE_DASH);
+    return reacquire(sample);
+}
+
 static MissionOutput read_task(const MissionSample *sample)
 {
     TaskReader *task = &mission.task;
     const bool center = (sample->mask & 0x06U) != 0U;
     const uint8_t mask = sample->mask;
-    const bool on_bar = (mask & ((mask >> 2) | (mask >> 3))) != 0U;
-    const float cm = distance_from(sample, mission.mark_l, mission.mark_r);
-    const uint8_t col = task->completed;
-    if (col == 1U && !task->on_bar && HAL_GetTick() - task->col1_end_ms >= CENTER_WHITE_MAX_MS)
+    const bool on_bar = is_bar_mask(mask);
+    const float search_cm = distance_from(sample, mission.mark_l, mission.mark_r);
+    uint8_t col = task->completed;
+    const bool has_first = col != 0U || task->on_bar;
+    const float win_cm = has_first ? distance_from(sample, task->col1_l, task->col1_r) : 0.0f;
+    if (has_first && win_cm > TASK_CODE_WINDOW_CM + TASK_CODE_MARGIN_CM)
         return fault();
-    if ((col != 0U || task->on_bar) && cm > TASK_CODE_WINDOW_CM + TASK_CODE_MARGIN_CM)
-        return fault();
+    if (col == 1U && !task->on_bar) {
+        if (HAL_GetTick() - task->col1_end_ms >= CENTER_WHITE_MAX_MS) return fault();
+        // 次列候选仍压线时按首拍位置判断，超窗后本拍可以重新作为首列候选。
+        const float start_cm = on_bar && task->streak ? task->edge_cm : win_cm;
+        if (start_cm > TASK_CODE_WINDOW_CM) {
+            if (task->col1_search_cm >= TASK_FALLBACK_MIN_CM) return task_fallback(sample, false);
+            *task = (TaskReader){.held = task->held};
+            col = 0U;
+        }
+    }
 
     task->ticks += sample->periods;
     if (col < 2U) {
+        // 从候选首拍计数，未确认前离带或漏拍重建候选时丢弃旧计数。
+        if (!task->on_bar && (!on_bar || task->streak == 0U)) {
+            task->bar_ticks[col] = 0U;
+            task->full_ticks[col] = 0U;
+        }
+        if (on_bar) {
+            task->bar_ticks[col] += sample->periods;
+            if (mask == 0x0FU) task->full_ticks[col] += sample->periods;
+        }
         if (col == 1U && task->on_bar && !on_bar && mask != 0U && !center)
             task->off_center_exit = true;
         if (on_bar == task->on_bar) {
@@ -284,29 +439,30 @@ static MissionOutput read_task(const MissionSample *sample)
                 task->edge_r = sample->right;
                 task->edge_ticks = task->ticks;
                 task->edge_ms = HAL_GetTick();
-                task->edge_cm = cm;
+                task->edge_cm = col == 0U ? search_cm : win_cm;
             }
             ++task->streak;
         }
-        // 候选存在时按首拍位置裁决，允许确认拍越过起始窗。
-        if (!task->on_bar) {
-            const float start_cm = task->streak ? task->edge_cm : cm;
-            if (start_cm > (col == 0U ? TASK_SEARCH_MAX_CM : TASK_CODE_WINDOW_CM))
-                return fault();
-        }
+        // 首列以候选首拍位置校验总搜索窗，确认拍可晚于窗末。
+        if (col == 0U && !task->on_bar &&
+            (task->streak ? task->edge_cm : search_cm) > TASK_SEARCH_MAX_CM)
+            return task_fallback(sample, false);
         if (task->streak >= TASK_STRIPE_TICKS) {
             if (on_bar) {
                 task->bar_l = task->edge_l;
                 task->bar_r = task->edge_r;
-                task->bar_ticks = task->edge_ticks;
+                task->bar_start_tick = task->edge_ticks;
                 if (col == 0U) {
-                    mission.mark_l = task->edge_l;
-                    mission.mark_r = task->edge_r;
+                    if (distance_from(sample, task->edge_l, task->edge_r) >
+                        TASK_CODE_WINDOW_CM + TASK_CODE_MARGIN_CM) return fault();
+                    task->col1_l = task->edge_l;
+                    task->col1_r = task->edge_r;
+                    task->col1_search_cm = task->edge_cm;
                 }
             } else {
                 task->width_pulses[col] = (task->edge_l - task->bar_l) +
                                           (task->edge_r - task->bar_r);
-                task->width_ticks[col] = task->edge_ticks - task->bar_ticks;
+                task->width_ticks[col] = task->edge_ticks - task->bar_start_tick;
                 if (task->width_pulses[col] == 0U) return fault();
                 if (col == 0U) {
                     task->col1_end_ms = HAL_GetTick();
@@ -316,7 +472,11 @@ static MissionOutput read_task(const MissionSample *sample)
                     task->bar2_end_ms = task->edge_ms;
                 }
                 ++task->completed;
-                if (task->completed == 1U && cm > TASK_CODE_WINDOW_CM) return fault();
+                if (task->completed == 1U && win_cm > TASK_CODE_WINDOW_CM) {
+                    if (task->col1_search_cm >= TASK_FALLBACK_MIN_CM || search_cm > TASK_SEARCH_MAX_CM)
+                        return task_fallback(sample, false);
+                    *task = (TaskReader){.held = task->held};
+                }
             }
             task->on_bar = on_bar;
             task->streak = 0U;
@@ -326,22 +486,29 @@ static MissionOutput read_task(const MissionSample *sample)
         task->streak = on_bar ? task->streak + 1U : 0U;
         if (task->streak >= TASK_STRIPE_TICKS) return fault();
     }
-    const bool searching = task->completed == 0U && !task->on_bar && task->streak == 0U;
+    const bool tracking = task->completed < 2U && !task->on_bar && task->streak == 0U;
+    const bool searching = tracking && task->completed == 0U;
     const bool clean_white = task->completed == 2U && !task->off_center_exit && mask == 0U;
-    const bool between_bars = task->completed == 1U && !task->on_bar && task->streak == 0U && mask == 0U;
+    const bool between_bars = tracking && task->completed == 1U && mask == 0U &&
+        (is_bar_mask(mission.last_mask) || mission.last_mask == 0x06U);
+    if (searching && mask == 0U && mission.gliding && search_cm >= TASK_FALLBACK_MIN_CM &&
+        distance_from(sample, mission.glide_l, mission.glide_r) >= TASK_GAP_FALLBACK_CM)
+        return task_fallback(sample, true);
     if (between_bars) return white_straight(sample, TASK_STRIPE_PPS);
-    if (!searching && !clean_white && mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
+    if (!tracking && !clean_white && mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
     if (clean_white) {
         if (HAL_GetTick() - task->bar2_end_ms >= CENTER_WHITE_MAX_MS) return fault();
         if (distance_from(sample, task->bar2_end_l, task->bar2_end_r) < TASK_CLEAR_WHITE_CM)
             return synced_straight(sample, TASK_STRIPE_PPS, task->bar2_end_l, task->bar2_end_r);
     }
     if (task->completed == 2U && ((center && !on_bar) || clean_white)) {
-        const bool first_thicker = task->width_pulses[0] == task->width_pulses[1]
-            ? task->width_ticks[0] >= task->width_ticks[1]
-            : task->width_pulses[0] > task->width_pulses[1];
-        saved_task_code = first_thicker ? 1 : 2;
-        BT_TaskCode((uint8_t)saved_task_code);
+        const uint32_t lhs = task->full_ticks[0] * task->bar_ticks[1];
+        const uint32_t rhs = task->full_ticks[1] * task->bar_ticks[0];
+        const bool first_is_middle = lhs != rhs ? lhs > rhs :
+            task->width_pulses[0] != task->width_pulses[1] ?
+                task->width_pulses[0] > task->width_pulses[1] :
+                task->width_ticks[0] >= task->width_ticks[1];
+        report_task_code(first_is_middle ? 1U : 2U);
         if (clean_white) {
             mission.mark_l = task->bar2_end_l;
             mission.mark_r = task->bar2_end_r;
@@ -362,7 +529,7 @@ static MissionOutput read_task(const MissionSample *sample)
     }
     const bool reset = task->held;
     task->held = false;
-    if (searching) {
+    if (tracking) {
         MissionOutput out = track_or_recover(sample);
         out.reset_steering |= reset;
         return out;
@@ -386,7 +553,7 @@ static MissionOutput enter_right_sign(const MissionSample *sample)
     mark(sample);
     transition(TRK_RIGHT_FIND_SIGN);
     mission.right_sign_armed = true;
-    mission.turn_streak = mission.curve_sign_streak ? mission.curve_sign_streak : (sample->mask == 15U);
+    mission.turn_streak = mission.curve_sign_streak ? mission.curve_sign_streak : is_bar_mask(sample->mask);
     return reacquire(sample);
 }
 
@@ -395,7 +562,7 @@ static MissionOutput follow_curve(const MissionSample *sample, float total_cm)
     const float angle = curve_turned_deg(sample);
     // 两个状态共用同一次采样；捕线或切段的那拍也参与识标。
     const bool sign = angle >= CURVE_SIGN_ARM_DEG && total_cm >= CURVE_DASH_MIN_TOTAL_CM &&
-                      sample->mask == 15U;
+                      is_bar_mask(sample->mask);
     mission.curve_sign_streak = sign ? mission.curve_sign_streak + 1U : 0U;
     if (mission.curve_sign_streak >= TURN_SIGN_TICKS) {
         MOTION_Abort();
@@ -411,14 +578,24 @@ static MissionOutput follow_curve(const MissionSample *sample, float total_cm)
     if (sample->mask == 0U) {
         mission.solid_active = false;
         if (mission.arc_stopped) return white_straight(sample, CENTER_WHITE_PPS);
-        if (total_cm >= TASK_TO_CURVE_CM && mission.white_ticks >= LINE_LOST_TICKS) {
-            if (!MOTION_StartArc(CURVE_DASH_TURN_RIGHT, CURVE_DASH_RADIUS_CM, CURVE_DASH_GAP_MAX_DEG,
-                                 CURVE_DASH_OUTER_PPS, true, CURVE_DASH_BLIND_DEG)) return fault();
-            transition(TRK_CROSS_CURVE_GAP);
-            return step_motion(sample);
+        const uint8_t inside_center = CURVE_DASH_TURN_RIGHT ? 0x02U : 0x04U;
+        const uint8_t outside_center = CURVE_DASH_TURN_RIGHT ? 0x04U : 0x02U;
+        const bool inside_outer = CURVE_DASH_TURN_RIGHT
+            ? (mission.last_mask == 0x01U || mission.last_mask == 0x03U)
+            : (mission.last_mask == 0x08U || mission.last_mask == 0x0CU);
+        const unsigned gap_ticks = inside_outer ? CURVE_INSIDE_OUTER_WHITE_TICKS :
+                                  mission.last_mask == inside_center ? CURVE_INSIDE_WHITE_TICKS :
+                                  mission.last_mask == outside_center ? SINGLE_CENTER_WHITE_TICKS :
+                                  CURVE_GAP_WHITE_TICKS;
+        if (total_cm >= TASK_TO_CURVE_CM && mission.white_ticks >= gap_ticks) {
+            const bool drifted_outside = CURVE_DASH_TURN_RIGHT
+                ? mission.last_valid_error >= 2.0f : mission.last_valid_error <= -2.0f;
+            return start_curve_gap(sample, drifted_outside);
         }
-        if (mission.gliding || was_centered()) return white_straight(sample, CENTER_WHITE_PPS);
-        return mission.white_ticks >= UNEXPECTED_WHITE_TICKS ? fault() : track(false);
+        if (total_cm < TASK_TO_CURVE_CM && center_white_ready())
+            return white_straight(sample, CENTER_WHITE_PPS);
+        if (mission.white_ticks >= UNEXPECTED_WHITE_TICKS) return fault();
+        return total_cm < TASK_TO_CURVE_CM ? track(false) : curve_track_wheels(mission.last_mask);
     }
     if (!mission.solid_active) {
         mission.solid_l = sample->left;
@@ -428,7 +605,8 @@ static MissionOutput follow_curve(const MissionSample *sample, float total_cm)
     if (mission.arc_stopped || (angle >= CURVE_SIGN_ARM_DEG &&
         distance_from(sample, mission.solid_l, mission.solid_r) >= CURVE_DASH_EXIT_SOLID_CM))
         return enter_right_sign(sample);
-    return track(false);
+
+    return total_cm < TASK_TO_CURVE_CM ? track(false) : curve_track_wheels(sample->mask);
 }
 
 static void turn_transition(const TurnPlan *plan, TurnPhase phase)
@@ -473,8 +651,8 @@ static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *samp
     // 若标志跨过里程门槛，仍等重新看到中心线再开放直角检测。
     if (within_clear && sign_pattern) mission.sign_center_seen = false;
     if (within_clear || mask != 0U) mission.sign_clear_white_ticks = 0U;
-    else if (mission.sign_clear_white_ticks < LINE_LOST_TICKS) ++mission.sign_clear_white_ticks;
-    if (is_plain_center(mask) || mission.sign_clear_white_ticks >= LINE_LOST_TICKS)
+    else if (mission.sign_clear_white_ticks < SIGN_CLEAR_WHITE_TICKS) ++mission.sign_clear_white_ticks;
+    if (is_plain_center(mask) || mission.sign_clear_white_ticks >= SIGN_CLEAR_WHITE_TICKS)
         mission.sign_center_seen = true;
 
     const bool corner_armed = !within_clear && mission.sign_center_seen;
@@ -491,7 +669,7 @@ static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *samp
     }
 
     // 急弯仅扫到一拍便冲出线时，车轴已接近拐点，跳过前移。
-    if (corner_armed && mission.white_ticks >= LINE_LOST_TICKS && mission.corner_candidate)
+    if (corner_armed && mission.white_ticks >= CORNER_LOST_WHITE_TICKS && mission.corner_candidate)
         return start_pivot(plan, sample);
     const bool corner = corner_armed && corner_pattern;
     if (turn_confirmed(corner, CORNER_90_TICKS)) {
@@ -506,7 +684,10 @@ static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *samp
         mission.sign_holding_straight = true;
         return equal_speed(CORNER_90_ADVANCE_PPS);
     }
-    if (mask == 0U) return white_straight(sample, SIGN_CLEAR_PPS);
+    if (mask == 0U) {
+        if (corner_armed && mission.corner_candidate) return track(false);
+        return white_straight(sample, SIGN_CLEAR_PPS);
+    }
     const bool reset = mission.sign_holding_straight;
     mission.sign_holding_straight = false;
     return track(reset);
@@ -547,11 +728,11 @@ static MissionOutput follow_turn(const MissionSample *sample, float cm)
     switch ((TurnPhase)(mission.state - plan->first)) {
     case TURN_FIND_SIGN: {
         const bool armed = (plan->right && mission.right_sign_armed) || cm >= plan->sign_min_cm;
-        const bool sign = armed && sample->mask == 15U;
+        const bool sign = armed && is_bar_mask(sample->mask);
         if (turn_confirmed(sign, TURN_SIGN_TICKS)) {
             return begin_settle((MissionState)(plan->first + TURN_SETTLE));
         }
-        return sign ? equal_speed(SIGN_CLEAR_PPS) : track_or_recover(sample);
+        return sign ? equal_speed(SIGN_CRUISE_PPS) : track_or_recover(sample);
     }
     case TURN_SETTLE:
         return settle_then_flash(sample, plan->right ? LED_TURN_RIGHT : LED_TURN_LEFT,
@@ -580,7 +761,7 @@ static MissionOutput follow_turn(const MissionSample *sample, float cm)
 // 两处双横线采用相同的“黑、离开、再黑”消抖。距离从首条确认时算起。
 static bool double_bar(const MissionSample *sample, float cm)
 {
-    const bool black = sample->mask == 15U;
+    const bool black = is_bar_mask(sample->mask);
     if ((mission.bars == LEAVE_FIRST || mission.bars == SEEK_SECOND) &&
         cm - mission.first_bar_cm > DOUBLE_LINE_MAX_GAP_CM) {
         // 一条过宽的黑带不能在窗口超时后被重复计数。
@@ -627,8 +808,11 @@ static MissionOutput motion_wheels(const MissionSample *sample)
     uint8_t mask = sample->mask;
     if (mission.state == TRK_ISLAND1_FIRST || mission.state == TRK_ISLAND1_SECOND ||
         mission.state == TRK_ISLAND2_FIRST || mission.state == TRK_ISLAND2_SECOND) {
-        // 环岛只用中间两路确认回线。全黑可能是横带，不作为中央实线。
-        mask = mask == 15U ? 0U : mask & 0x06U;
+        // 过滤正压、斜压横带及横带尾沿的短暂中线信号。
+        const uint8_t center = is_bar_mask(sample->mask) ? 0U : (sample->mask & 0x06U);
+        if (center == 0U) mission.ring_line_streak = 0U;
+        else if (mission.ring_line_streak < ISLAND_RING_CAPTURE_TICKS) ++mission.ring_line_streak;
+        mask = mission.ring_line_streak >= ISLAND_RING_CAPTURE_TICKS ? center : 0U;
     }
     return (MissionOutput){.drive = MISSION_WHEELS,
                            .wheels = MOTION_Update(sample->left, sample->right, mask)};
@@ -661,12 +845,14 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
         return fault();
     if (mission.align == ALIGN_TRACK && cm >= ISLAND_ALIGN_PROBE_CM && sample->mask == 0U) {
         mission.align = ALIGN_PROBE;
+        mission.align_probe_left = mission.last_valid_error < 0.0f;
         mission.align_ref_l = sample->left;
         mission.align_ref_r = sample->right;
     }
     if (mission.align == ALIGN_PROBE) {
         if (sample->mask == 0U)
-            return probe(distance_from(sample, mission.align_ref_l, mission.align_ref_r));
+            return probe_dir(distance_from(sample, mission.align_ref_l, mission.align_ref_r),
+                             mission.align_probe_left);
         mission.align = ALIGN_RECENTER;
         mission.align_ref_l = sample->left;
         mission.align_ref_r = sample->right;
@@ -676,7 +862,7 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
         ? distance_from(sample, mission.align_ref_l, mission.align_ref_r) >= ISLAND_ALIGN_RECENTER_CM
         : cm >= ISLAND_MID_ALIGN_CM;
     if (aligned && is_plain_center(sample->mask)) return start_ring(plan, sample, SECOND_RING);
-    if (sample->mask == 0U) return white_straight(sample, SIGN_CLEAR_PPS);
+    if (sample->mask == 0U) return white_straight(sample, SIGN_CRUISE_PPS);
     return track(false);
 }
 
@@ -693,9 +879,18 @@ static MissionOutput follow_island(const IslandPlan *plan, const MissionSample *
             return start_distance(sample, (MissionState)(plan->find + ENTER_ISLAND),
                                   ISLAND_ENTRY_CM, DOUBLE_LINE_PPS);
         }
-        if (sample->mask == 15U || (sample->mask == 0U &&
-            (mission.bars == LEAVE_FIRST || mission.bars == SEEK_SECOND)))
-            return equal_speed(DOUBLE_LINE_PPS);
+        const bool centered_gap = sample->mask == 0U &&
+            (mission.bars == LEAVE_FIRST || mission.bars == SEEK_SECOND) &&
+            (is_bar_mask(mission.last_mask) || mission.last_mask == 0x06U);
+        if (is_bar_mask(sample->mask) || centered_gap) {
+            if (!mission.bar_syncing) {
+                mission.bar_sync_l = sample->left;
+                mission.bar_sync_r = sample->right;
+                mission.bar_syncing = true;
+            }
+            return synced_straight(sample, SIGN_CRUISE_PPS, mission.bar_sync_l, mission.bar_sync_r);
+        }
+        mission.bar_syncing = false;
         return track_or_recover(sample);
     }
     if (phase == ALIGN_RINGS) return align_rings(plan, sample, cm);
@@ -746,10 +941,10 @@ static MissionOutput update_stage(const MissionSample *sample, float cm)
     case TRK_ISLAND2_ALIGN: case TRK_ISLAND2_SECOND:
         return follow_island(&islands[1], sample, cm);
     case TRK_FIND_FINISH: {
-        const bool stripe = cm >= FINISH_MIN_CM && sample->mask == 15U;
+        const bool stripe = cm >= FINISH_MIN_CM && sample->mask == 0x0FU;
         if (turn_confirmed(stripe, ZEBRA_ENTRY_TICKS))
             return start_distance(sample, TRK_CROSS_FINISH, FINISH_CROSS_CM, FINISH_CROSS_PPS);
-        return stripe ? equal_speed(FINISH_CROSS_PPS) : track_or_recover(sample);
+        return stripe ? equal_speed(SIGN_CRUISE_PPS) : track_or_recover(sample);
     }
     case TRK_CROSS_FINISH: {
         const MissionOutput out = motion_wheels(sample);
@@ -786,6 +981,7 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
         mission.turn_streak = 0U;
         mission.sign_clear_white_ticks = 0U;
         mission.curve_sign_streak = 0U;
+        mission.ring_line_streak = 0U;
         mission.task.streak = 0U;
     }
     if (sample->mask != 0U) mission.white_ticks = 0U;
@@ -800,6 +996,9 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
     const float cm = distance_from(sample, mission.mark_l, mission.mark_r);
 
     MissionOutput out = update_stage(sample, cm);
-    if (regained && out.drive == MISSION_TRACK) out.reset_steering = true;
+    if (out.drive == MISSION_TRACK) {
+        out.reset_steering |= regained;
+        out.cruise_pps = mission_cruise_pps(distance_from(sample, mission.mark_l, mission.mark_r));
+    }
     return out;
 }

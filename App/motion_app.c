@@ -68,15 +68,16 @@ void MOTION_Abort(void)
 }
 
 /* 动作结束时校验编码器路径是否有效，防止单轮断线/卡死凑满计数误报完成 */
-static bool encoder_path_valid(float outer, float inner)
+static bool encoder_path_valid(float outer, float inner, bool caught)
 {
     // 1) 直行和原地掉头要求双轮均参与；总脉冲 < 6（单轮约 3 脉冲）时容许低分辨率码盘量化误差。
     if (move.action == SPIN || move.action == STRAIGHT) {
         return outer + inner < 6.0f || (outer > 0.0f && inner > 0.0f);
     }
-    // 2) 圆弧要求外轮行程 >= 内轮行程，且预期内轮应走 >= 3 脉冲时内轮必须实际有脉冲。
     if (move.action == ARC) {
-        return outer >= inner && (inner > 0.0f || move.ratio * outer < 3.0f);
+        // 提前捕线允许起步时内轮略快，明显反向已在调用前拦截。
+        const bool inner_valid = inner > 0.0f || move.ratio * outer < 3.0f;
+        return inner_valid && (caught ? (outer > 0.0f || inner < 3.0f) : outer >= inner);
     }
     return true;
 }
@@ -150,7 +151,7 @@ MotionOutput MOTION_Update(uint32_t left, uint32_t right, uint8_t mask)
     } else if (reverse_fault) {
         move.result = MOTION_FAULT;
     } else if (caught || reached_limit) {
-        move.result = !encoder_path_valid(outer, inner) ? MOTION_FAULT :
+        move.result = !encoder_path_valid(outer, inner, caught) ? MOTION_FAULT :
                       caught ? MOTION_LINE : MOTION_DONE;
     } else if (progress > move.best_progress) {
         // 只用超过历史最大值的有效进度刷新时间，且先检查旧时间戳。
