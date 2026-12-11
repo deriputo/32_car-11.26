@@ -33,7 +33,7 @@
 #define CURVE_DASH_RADIUS_CM       34.0f   // 车体中心的圆弧半径
 #define CURVE_DASH_GAP_MAX_DEG     16.0f   // 标准半径圆弧的转角上限
 #define CURVE_DASH_RECOVER_RADIUS_CM  20.0f   // 偏出圆外侧时的紧半径内切弧
-#define CURVE_DASH_RECOVER_MAX_DEG    65.0f   // 紧半径内切弧的最大搜线转角
+#define CURVE_DASH_RECOVER_MAX_DEG    90.0f   // 紧半径内切弧的最大搜线转角
 #define CURVE_DASH_BLIND_DEG        0.0f
 #define CURVE_SPEED_SCALE           0.75f
 #define CURVE_DASH_OUTER_PPS       (30.0f * CURVE_SPEED_SCALE)
@@ -95,9 +95,9 @@
 #define ISLAND_ALIGN_RECENTER_CM   2.0f
 #define ISLAND_ALIGN_MAX_CM       28.0f
 #define ISLAND_ALIGN_MAX_MS       2500U
-#define FINISH_MIN_CM             55.0f
+#define FINISH_MIN_CM             42.0f
 #define ZEBRA_ENTRY_TICKS            2U
-#define FINISH_CROSS_CM           14.0f
+#define FINISH_CROSS_CM           18.0f
 #define FINISH_CROSS_PPS          30.0f
 
 /* 数值直接用于 STG1。每处转向的六个连续编号按相同的动作顺序排列。 */

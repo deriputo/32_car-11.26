@@ -843,7 +843,10 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
 {
     if (cm > ISLAND_ALIGN_MAX_CM || HAL_GetTick() - mission.align_started_ms >= ISLAND_ALIGN_MAX_MS)
         return fault();
-    if (mission.align == ALIGN_TRACK && cm >= ISLAND_ALIGN_PROBE_CM && sample->mask == 0U) {
+    const bool can_glide = mission.last_mask == 0x06U || mission.gliding;
+    if (sample->mask == 0U &&
+        ((mission.align == ALIGN_TRACK && cm >= ISLAND_ALIGN_PROBE_CM) ||
+         (mission.align == ALIGN_RECENTER && !can_glide && mission.white_ticks >= LINE_LOST_TICKS))) {
         mission.align = ALIGN_PROBE;
         mission.align_probe_left = mission.last_valid_error < 0.0f;
         mission.align_ref_l = sample->left;
@@ -862,7 +865,7 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
         ? distance_from(sample, mission.align_ref_l, mission.align_ref_r) >= ISLAND_ALIGN_RECENTER_CM
         : cm >= ISLAND_MID_ALIGN_CM;
     if (aligned && is_plain_center(sample->mask)) return start_ring(plan, sample, SECOND_RING);
-    if (sample->mask == 0U) return white_straight(sample, SIGN_CRUISE_PPS);
+    if (sample->mask == 0U && can_glide) return white_straight(sample, SIGN_CRUISE_PPS);
     return track(false);
 }
 

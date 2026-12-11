@@ -1057,7 +1057,9 @@ static void run_course(unsigned code, bool narrow)
         assert(actual.drive == MISSION_TRACK && actual.cruise_pps == SIGN_CRUISE_PPS);
         assert(target_left + target_right == 2.0f * (SIGN_CRUISE_PPS - 5.0f));
         if (narrow) {
-            assert_speed(observe(0, 3, 3), SIGN_CRUISE_PPS);
+            const float left = target_left, right_target = target_right;
+            assert(observe(0, 3, 3).drive == MISSION_TRACK);
+            assert(target_left == left && target_right == right_target && !mission.gliding);
             MissionOutput sweep = observe(0, 3, 3);
             assert(sweep.wheels.left < sweep.wheels.right); // 首环在左中探头捕线
             assert(observe(2, 1, 1).reset_steering);
@@ -1089,7 +1091,12 @@ static void run_course(unsigned code, bool narrow)
     assert(mission.state == TRK_FIND_FINISH && !MOTION_IsActive());
     assert_speed(observe(0x0FU, 1, 1), FINISH_CROSS_PPS);
     assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
-    for (unsigned i = 0; i < 14; ++i) observe(i % 4 < 2 ? 15 : 6, 1, 1);
+    const uint32_t cross_pulses = (uint32_t)ceilf(FINISH_CROSS_CM * WHEEL_PULSES_PER_CM);
+    for (uint32_t i = 0; i + 1U < cross_pulses; ++i) {
+        assert_speed(observe(i < 16U && i % 4U < 2U ? 15 : 6, 1, 1), FINISH_CROSS_PPS);
+        assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
+    }
+    assert(observe(6, 1, 1).drive == MISSION_BRAKE);
     assert(mission.state == TRK_FINISH_SETTLE);
     observe(6, 1, 0);
     for (unsigned i = 1; i <= 10; ++i) {
@@ -1110,6 +1117,29 @@ static void run_course(unsigned code, bool narrow)
 static void full_course_narrow(unsigned code)
 {
     run_course(code, true);
+}
+
+static void finish_cross_boundaries(void)
+{
+    const uint32_t gate = (uint32_t)ceilf(42.0f * WHEEL_PULSES_PER_CM);
+    const uint32_t crossing = (uint32_t)ceilf(18.0f * WHEEL_PULSES_PER_CM);
+    enter(TRK_FIND_FINISH);
+    assert(observe(0x06U, gate - 1U, gate - 1U).cruise_pps == 0.0f);
+    for (unsigned tick = 0; tick < ZEBRA_ENTRY_TICKS; ++tick) {
+        const MissionOutput out = observe(0x0FU, 0, 0);
+        assert(out.drive == MISSION_TRACK && out.cruise_pps == 0.0f);
+        assert(mission.state == TRK_FIND_FINISH && !MOTION_IsActive());
+    }
+    assert(observe(0x06U, 1, 1).cruise_pps == SIGN_CRUISE_PPS);
+    assert_speed(observe(0x0FU, 0, 0), SIGN_CRUISE_PPS);
+    assert(mission.state == TRK_FIND_FINISH && !MOTION_IsActive());
+    assert_speed(observe(0x0FU, 0, 0), FINISH_CROSS_PPS);
+    assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
+    assert_speed(observe(0x06U, crossing - 1U, crossing - 1U), FINISH_CROSS_PPS);
+    assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
+    assert(observe(0x06U, 1, 1).drive == MISSION_BRAKE);
+    assert(mission.state == TRK_FINISH_SETTLE && !MOTION_IsActive());
+    puts("PASS finish: detection gate at 42 cm, brake after 18 cm crossing");
 }
 
 static void missed_corner(void)
@@ -1298,7 +1328,10 @@ static void late_stops(void)
             observe(6, gate, gate);
             observe(15, 1, 1);
             observe(15, 1, 1);
-            if (phase >= TRK_FINISH_SETTLE) observe(6, 14, 14);
+            if (phase >= TRK_FINISH_SETTLE) {
+                const uint32_t cross = (uint32_t)ceilf(FINISH_CROSS_CM * WHEEL_PULSES_PER_CM);
+                observe(6, cross, cross);
+            }
             if (phase == TRK_FINISH_FLASH)
                 for (unsigned i = 0; i < 10; ++i) observe(6, 0, 0);
             assert(mission.state == phase);
@@ -1572,7 +1605,9 @@ static void curve_boundaries(void)
             assert(mission.state == TRK_CURVE_DASH && MOTION_GetResult() == MOTION_LINE);
         } else {
             const uint32_t limit = (uint32_t)ceilf(CURVE_DASH_RECOVER_MAX_DEG * pulses_per_deg);
-            assert(observe(0, 5, 5 + limit).drive == MISSION_BRAKE);
+            assert(observe(0, 5, 5 + limit - 1U).drive == MISSION_WHEELS);
+            assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
+            assert(observe(0, 0, 1).drive == MISSION_BRAKE);
             assert(mission.state == TRK_FAULT && MOTION_GetResult() == MOTION_DONE);
             assert(left_motor == 0.0f && right_motor == 0.0f);
         }
@@ -1588,7 +1623,7 @@ static void curve_boundaries(void)
     assert(fabsf(target_left - recover_ratio * CURVE_DASH_OUTER_PPS) < 0.001f);
 
     const uint32_t pulse_diff = (uint32_t)ceilf(
-        50.0f * 0.01745329252f * WHEEL_TRACK_CM * WHEEL_PULSES_PER_CM);
+        75.0f * 0.01745329252f * WHEEL_TRACK_CM * WHEEL_PULSES_PER_CM);
     assert(observe(0, 5, 5 + pulse_diff).drive == MISSION_WHEELS);
     assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
     assert(observe(0x06U, 0, 0).drive == MISSION_WHEELS);
@@ -1897,6 +1932,10 @@ static void align_probe_direction(void)
         const bool left_first = i == 0U;
         assert(observe(edge_masks[i], probe_start - 1U, probe_start - 1U).drive == MISSION_TRACK);
         assert(left_first ? trace.line_error < 0.0f : trace.line_error > 0.0f);
+        const float initial_left = target_left, initial_right = target_right;
+        assert(observe(0, 0, 0).drive == MISSION_TRACK);
+        assert(mission.align == ALIGN_TRACK && !mission.gliding);
+        assert(target_left == initial_left && target_right == initial_right);
         const float first_left = left_first ? LAUNCH_PROBE_INNER_PPS : LAUNCH_PROBE_OUTER_PPS;
         const float first_right = left_first ? LAUNCH_PROBE_OUTER_PPS : LAUNCH_PROBE_INNER_PPS;
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
@@ -1910,16 +1949,44 @@ static void align_probe_direction(void)
         assert(target_left == first_right && target_right == first_left);
         assert_speed(observe(0, 1, 1), LAUNCH_WHITE_PPS);
 
-        const MissionOutput caught = observe(6, 0, 0);
+        const uint8_t recenter_edge = edge_masks[1U - i];
+        const uint8_t recenter_inner = left_first ? 0x04U : 0x02U;
+        const MissionOutput caught = observe(recenter_edge, 0, 0);
         assert(caught.drive == MISSION_TRACK && caught.reset_steering);
         assert(mission.align == ALIGN_RECENTER && !MOTION_IsActive());
+        const float recenter_left = target_left, recenter_right = target_right;
+        assert(left_first ? recenter_left > recenter_right : recenter_left < recenter_right);
+        for (unsigned tick = 0; tick < 2U; ++tick) {
+            assert(observe(0, 0, 0).drive == MISSION_TRACK);
+            assert(mission.align == ALIGN_RECENTER && !mission.gliding);
+            assert(target_left == recenter_left && target_right == recenter_right);
+        }
+        assert(observe(recenter_inner, 1, 1).drive == MISSION_TRACK);
+        assert(mission.align == ALIGN_RECENTER && mission.white_ticks == 0U);
+
+        const uint32_t align_started = mission.align_started_ms;
+        const float inner_left = target_left, inner_right = target_right;
+        for (unsigned tick = 1; tick < LINE_LOST_TICKS; ++tick) {
+            assert(observe(0, 0, 0).drive == MISSION_TRACK);
+            assert(mission.align == ALIGN_RECENTER && !mission.gliding);
+            assert(target_left == inner_left && target_right == inner_right);
+        }
+        assert(observe(0, 1, 1).drive == MISSION_WHEELS);
+        assert(mission.align == ALIGN_PROBE && mission.align_probe_left != left_first);
+        assert(mission.align_ref_l == trace.left && mission.align_ref_r == trace.right);
+        assert(mission.align_started_ms == align_started);
+        assert(target_left == first_right && target_right == first_left);
+
+        assert(observe(6, 0, 0).reset_steering);
+        assert_speed(observe(0, 0, 0), SIGN_CRUISE_PPS);
+        assert(mission.align == ALIGN_RECENTER && mission.gliding && !MOTION_IsActive());
         assert(observe(6, recenter - 1U, recenter - 1U).drive == MISSION_TRACK);
         assert(mission.state == TRK_ISLAND2_ALIGN && !MOTION_IsActive());
         assert(observe(6, 1, 1).drive == MISSION_WHEELS);
         assert(mission.state == TRK_ISLAND2_SECOND && MOTION_IsActive());
         assert(!mission.align_probe_left);
     }
-    puts("PASS island 2: probe follows last line error, switches sweep, then recenters before second ring");
+    puts("PASS island 2: white gaps hold steering, prolonged loss reprobes, centered glide and recenter allow second ring");
 }
 
 static void align_faults(void)
@@ -1972,6 +2039,7 @@ int main(void)
     full_course_narrow(1);
     full_course_narrow(2);
     puts("PASS four complete laps: wide/narrow, both task codes and ring orders");
+    finish_cross_boundaries();
     short_outer_white_gaps();
     sharp_s_recovery();
     launch_and_glide();
