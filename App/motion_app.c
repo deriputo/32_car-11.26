@@ -56,6 +56,12 @@ bool MOTION_StartTurn(bool right, float degrees, bool spin, bool capture, float 
                                 angle_pulses(degrees), capture, angle_pulses(blind));
 }
 
+bool MOTION_StartPivot(bool right, float degrees, float speed, bool capture, float blind)
+{
+    return degrees > 0 && begin(PIVOT, right, speed,
+                                angle_pulses(degrees), capture, angle_pulses(blind));
+}
+
 bool MOTION_IsActive(void) { return move.result == MOTION_RUNNING; }
 MotionResult MOTION_GetResult(void) { return move.result; }
 

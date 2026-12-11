@@ -428,7 +428,7 @@ static void stage_cruise_limits(void)
         {TRK_ISLAND2_FIND, ISLAND2_MIN_CM},
         {TRK_FIND_FINISH, FINISH_MIN_CM},
     };
-    const uint32_t calm = (uint32_t)ceilf(ISLAND_EXIT_CALM_CM * WHEEL_PULSES_PER_CM);
+    const uint32_t calm = (uint32_t)ceilf(10.0f * WHEEL_PULSES_PER_CM);
     for (unsigned i = 0; i < sizeof gated / sizeof gated[0]; ++i) {
         enter(gated[i].stage);
         const uint32_t gate = (uint32_t)ceilf(gated[i].min_cm * WHEEL_PULSES_PER_CM);
@@ -480,8 +480,9 @@ static void start_corner(const TurnPlan *plan, bool narrow_line)
     MissionOutput out = observe(0, 2, 2);
     assert(mission.state == plan->first + TURN_PIVOT);
     assert(out.drive == MISSION_WHEELS);
-    assert(out.wheels.left == (plan->right ? MOTION_PIVOT_PPS : 0.0f));
-    assert(out.wheels.right == (plan->right ? 0.0f : MOTION_PIVOT_PPS));
+    const float pivot_pps = plan->first == TRK_LEFT2_FIND_SIGN ? 28.0f : 38.0f;
+    assert(out.wheels.left == (plan->right ? pivot_pps : 0.0f));
+    assert(out.wheels.right == (plan->right ? 0.0f : pivot_pps));
     assert(target_left == out.wheels.left && target_right == out.wheels.right);
     assert_off();
 }
@@ -590,7 +591,17 @@ static void task_noise_and_width(void)
     assert(mission.task.width_ticks[0] == 2 && mission.task.width_ticks[1] == 2);
     assert(task_frames == before);
     assert(observe(6, 0, 0).reset_steering);
-    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 1 && task_frames == before + 1);
+    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2 && task_frames == before + 1);
+
+    for (unsigned code = 1; code <= 2; ++code) {
+        before = task_frames;
+        enter(TRK_TASK_CODE);
+        task_bar(0x0FU, 2, code == 1U ? 1U : 2U);
+        task_bar(0x0FU, 2, code == 1U ? 2U : 1U);
+        assert(mission.state == TRK_CURVE_DASH && saved_task_code == (int)code);
+        assert(task_frames == before + 1U);
+    }
+    puts("PASS equal full-black ratios: thin-to-wide reports 1, wide-to-thin reports 2");
 }
 
 // 首列首拍为窗口零点，确认离开时每轮累计前进 3 脉冲。
@@ -677,7 +688,7 @@ static void task_windows(void)
         assert(mission.state == TRK_TASK_CODE);
         observe(6, 1, extra); // 25.0 / 25.5 cm
         if (extra) task_fault(before);
-        else assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2 && task_frames == before + 1);
+        else assert(mission.state == TRK_CURVE_DASH && saved_task_code == 1 && task_frames == before + 1);
     }
 }
 
@@ -764,7 +775,7 @@ static void task_boundaries(void)
     assert_speed(observe(13, 1, 1), TASK_STRIPE_PPS);
     assert_speed(observe(6, 0, 0), TASK_STRIPE_PPS);
     observe(6, 1, 1);               // 2 pulses/wheel in 4 ticks
-    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 1 && task_frames == before + 1);
+    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2 && task_frames == before + 1);
     before = task_frames;
 
     enter(TRK_TASK_CODE);
@@ -787,7 +798,7 @@ static void task_boundaries(void)
     enter(TRK_TASK_CODE);
     task_bar(7, 2, 2);
     task_bar(14, 4, 1);
-    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2 && task_frames == before + 1);
+    assert(mission.state == TRK_CURVE_DASH && saved_task_code == 1 && task_frames == before + 1);
 }
 
 static void front_seven(unsigned code, bool narrow)
@@ -924,9 +935,42 @@ static void test_marker_single_sensor(void)
             assert(observe(0, 0, 0).drive == MISSION_TRACK && !MOTION_IsActive());
         assert(observe(0, 0, 0).drive == MISSION_WHEELS);
         assert(mission.state == plan->first + TURN_PIVOT && MOTION_IsActive());
+        assert(target_left == (plan->right ? 38.0f : 0.0f));
+        assert(target_right == (plan->right ? 0.0f : 38.0f));
         finish_corner(plan);
     }
     puts("PASS outer-sensor correction holds across a short white gap; four whites start pivot");
+}
+
+static void sign_clear_outer_recovery(void)
+{
+    const TurnPlan *plan = &turn_plans[0];
+    const uint32_t clear = (uint32_t)ceilf(SIGN_CLEAR_CM * WHEEL_PULSES_PER_CM);
+    const uint8_t outer_masks[] = {0x01U, 0x08U};
+    for (unsigned i = 0; i < sizeof outer_masks / sizeof outer_masks[0]; ++i) {
+        enter(plan->first);
+        see_sign(plan);
+        settle(plan);
+        flash_and_clear(plan);
+        assert(mission.last_mask == 0U);
+        assert_speed(observe(0, 0, 0), 38.0f);
+
+        assert(observe(outer_masks[i], clear, clear).drive == MISSION_TRACK);
+        const float left = target_left, right = target_right;
+        assert(i == 0U ? left < right : left > right);
+        for (unsigned tick = 1; tick < LINE_LOST_TICKS; ++tick) {
+            assert(observe(0, 1, 1).drive == MISSION_TRACK);
+            assert(target_left == left && target_right == right);
+            assert(!mission.sign_center_seen && !mission.gliding && !MOTION_IsActive());
+        }
+        assert(observe(0, 1, 1).drive == MISSION_WHEELS);
+        assert(mission.state == TRK_RIGHT_FIND_CORNER && mission.recovering && MOTION_IsActive());
+        assert(target_left == (i == 0U ? 0.0f : MOTION_PIVOT_PPS));
+        assert(target_right == (i == 0U ? MOTION_PIVOT_PPS : 0.0f));
+        assert(observe(0x06U, 0, 0).reset_steering);
+        assert(mission.state == TRK_RIGHT_FIND_CORNER && !mission.recovering && !MOTION_IsActive());
+    }
+    puts("PASS unarmed right sign: initial white goes straight, outer loss holds steering and starts recovery");
 }
 
 static void test_settle(void)
@@ -1012,12 +1056,13 @@ static void test_stop(void)
 
 static void double_stripe(unsigned distance)
 {
+    const uint32_t min_gap = (uint32_t)ceilf(DOUBLE_LINE_MIN_GAP_CM * WHEEL_PULSES_PER_CM);
     observe(6, distance, distance);
     observe(15, 1, 1);
     observe(15, 1, 1);
     observe(6, 1, 1);
     observe(6, 1, 1);
-    observe(15, 1, 1);
+    observe(15, min_gap - 2U, min_gap - 2U);
     observe(15, 1, 1);
 }
 
@@ -1029,8 +1074,8 @@ static void ring(bool right, MissionOutput first)
     const float ratio = (radius - half_track) / (radius + half_track);
     const float initial_outer = right ? first.wheels.left : first.wheels.right;
     const float initial_inner = right ? first.wheels.right : first.wheels.left;
-    assert(initial_outer == ISLAND_RING_OUTER_PPS);
-    assert(fabsf(initial_inner - ISLAND_RING_OUTER_PPS * ratio) < 0.001f);
+    assert(initial_outer == 50.0f);
+    assert(fabsf(initial_inner - initial_outer * ratio) < 0.001f);
 
     const float outer_per_tick = ISLAND_RING_OUTER_PPS * SPEED_SAMPLE_PERIOD_MS / 1000.0f;
     const float inner_per_tick = outer_per_tick * ratio;
@@ -1167,9 +1212,9 @@ static void finish_cross_boundaries(void)
 
 static void missed_corner(void)
 {
-    const unsigned masks[][4] = {{14, 12, 8, 15}, {7, 3, 1, 15}};
+    const uint8_t masks[][4] = {{14, 12, 8, 15}, {7, 3, 1, 15}};
     const uint32_t clear = (uint32_t)ceilf(SIGN_CLEAR_CM * WHEEL_PULSES_PER_CM);
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof turn_plans / sizeof turn_plans[0]; ++i) {
         const TurnPlan *plan = &turn_plans[i];
         for (unsigned j = 0; j < 4; ++j) {
             enter(plan->first);
@@ -1177,11 +1222,14 @@ static void missed_corner(void)
             settle(plan);
             flash_and_clear(plan);
             observe(6, clear, clear);
-            observe(masks[i][j], 1, 1);
+            observe(masks[plan->right ? 0U : 1U][j], 1, 1);
             for (unsigned tick = 1; tick < CORNER_LOST_WHITE_TICKS; ++tick)
                 assert(observe(0, 0, 0).drive == MISSION_TRACK && !MOTION_IsActive());
             assert(observe(0, 0, 0).drive == MISSION_WHEELS);
             assert(mission.state == plan->first + TURN_PIVOT && MOTION_IsActive());
+            const float pivot_pps = plan->first == TRK_LEFT2_FIND_SIGN ? 28.0f : 38.0f;
+            assert(target_left == (plan->right ? pivot_pps : 0.0f));
+            assert(target_right == (plan->right ? 0.0f : pivot_pps));
             finish_corner(plan);
         }
     }
@@ -1206,7 +1254,7 @@ static void bar_noise(void)
     observe(0x06U, 1, 1);
     observe(0x06U, 1, 1);
     assert(mission.bars == SEEK_SECOND);
-    assert_speed(observe(0x0EU, 1, 1), SIGN_CRUISE_PPS);
+    assert_speed(observe(0x0EU, 2, 2), SIGN_CRUISE_PPS);
     observe(0x07U, 1, 1);
     assert(mission.state == TRK_ISLAND1_ENTER && MOTION_IsActive());
 
@@ -1241,6 +1289,7 @@ static void island_entry_sync_and_recovery(void)
 
     assert(observe(0x06U, 2, 0).drive == MISSION_TRACK && !mission.bar_syncing);
     assert(mission.bars == SEEK_SECOND);
+    assert(observe(0x06U, 2, 2).drive == MISSION_TRACK);
     assert_speed(observe(0x0EU, 1, 0), SIGN_CRUISE_PPS);
     assert(mission.bar_syncing && mission.bar_sync_l == trace.left && mission.bar_sync_r == trace.right);
     assert(mission.bar_sync_l != first_l && mission.bar_sync_r != first_r);
@@ -1268,6 +1317,42 @@ static void island_entry_sync_and_recovery(void)
     double_stripe(0);
     assert(mission.state == TRK_ISLAND1_ENTER && MOTION_IsActive());
     puts("PASS island stripe wheel synchronization and expired stripe reset after recovery");
+}
+
+static void double_stripe_min_gap(void)
+{
+    for (unsigned i = 0; i < sizeof islands / sizeof islands[0]; ++i) {
+        const IslandPlan *plan = &islands[i];
+        enter(plan->find);
+        saved_task_code = 1;
+        const uint32_t entry = (uint32_t)ceilf(plan->min_cm * WHEEL_PULSES_PER_CM);
+        observe(0x06U, entry, entry);
+        observe(0x0FU, 1, 1);
+        observe(0x0FU, 1, 1);
+        assert(mission.bars == LEAVE_FIRST);
+        const float first_cm = mission.first_bar_cm;
+        const uint32_t first_ms = mission.first_bar_ms;
+
+        // 码盘每轮 1 脉冲/cm，使用 2.0 和 2.5 cm 覆盖实测约 2.2 cm 的抖动。
+        observe(0x06U, 1, 1);
+        observe(0x06U, 1, 1);
+        assert(mission.bars == SEEK_SECOND);
+        assert_speed(observe(0x0FU, i, 0), SIGN_CRUISE_PPS);
+        assert_speed(observe(0x0FU, 0, 0), SIGN_CRUISE_PPS);
+        assert(mission.state == plan->find && !MOTION_IsActive());
+        assert(mission.bars == LEAVE_FIRST && mission.turn_streak == 0U);
+        assert(mission.first_bar_cm == first_cm && mission.first_bar_ms == first_ms);
+
+        observe(0x06U, 1U - i, 1);
+        observe(0x06U, 0, 0);
+        assert(mission.bars == SEEK_SECOND);
+        assert_speed(observe(0x0FU, 1, 1), SIGN_CRUISE_PPS); // 正好 4 cm，开始确认第二条。
+        assert(mission.bars == SEEK_SECOND && mission.turn_streak == 1U);
+        assert(mission.state == plan->find && !MOTION_IsActive());
+        assert_speed(observe(0x0FU, 1, 1), DOUBLE_LINE_PPS);
+        assert(mission.state == plan->find + ENTER_ISLAND && MOTION_IsActive());
+    }
+    puts("PASS both island entries reject first-stripe bounce and accept second stripe from 4 cm");
 }
 
 static void island2_entry_gaps(void)
@@ -1553,6 +1638,7 @@ static void recognition_speed_outer_sensor(void)
         {TRK_LEFT2_FIND_SIGN, LEFT2_SIGN_AFTER_TURN_CM},
         {TRK_ISLAND1_FIND, ISLAND1_MIN_CM},
         {TRK_ISLAND2_FIND, ISLAND2_MIN_CM},
+        {TRK_FIND_FINISH, FINISH_MIN_CM},
     };
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         enter(stages[i].state);
@@ -1567,7 +1653,23 @@ static void recognition_speed_outer_sensor(void)
             assert(target_right == (side == 0U ? 20.0f : 0.0f));
         }
     }
-    puts("PASS task, signs and island recognition: 25 pps cruise and 20/0 on outer sensor");
+    puts("PASS task, signs, island entries and finish recognition at 25 pps");
+}
+
+static void bluetooth_pivot_speed(void)
+{
+    command("MODE,IDLE\n");
+    const char *turns[] = {"TEST,TURN,L,90\n", "TEST,TURN,R,90\n"};
+    for (unsigned i = 0; i < sizeof turns / sizeof turns[0]; ++i) {
+        command(turns[i]);
+        assert(MOTION_IsActive());
+        const MotionOutput out = MOTION_Update(sample.left_count, sample.right_count, 0U);
+        assert(!out.direct_pwm);
+        assert(out.left == (i == 0U ? 0.0f : 28.0f));
+        assert(out.right == (i == 0U ? 28.0f : 0.0f));
+        MOTION_Abort();
+    }
+    puts("PASS Bluetooth TEST,TURN retains 28 pps in both directions");
 }
 
 static void early_arc_capture_encoder_paths(void)
@@ -1714,9 +1816,9 @@ static void curve_boundaries(void)
     };
     for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         assert(observe(targets[i].mask, 1, 1).drive == MISSION_WHEELS);
-        assert(target_left == targets[i].left * CURVE_SPEED_SCALE && target_right == targets[i].right * CURVE_SPEED_SCALE);
+        assert(target_left == targets[i].left * 0.85f && target_right == targets[i].right * 0.85f);
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
-        assert(target_left == targets[i].left * CURVE_SPEED_SCALE && target_right == targets[i].right * CURVE_SPEED_SCALE);
+        assert(target_left == targets[i].left * 0.85f && target_right == targets[i].right * 0.85f);
         assert(mission.state == TRK_CURVE_DASH && !MOTION_IsActive());
     }
     next_periods = 2;
@@ -2097,6 +2199,7 @@ int main(void)
     sharp_s_recovery();
     launch_and_glide();
     recognition_speed_outer_sensor();
+    bluetooth_pivot_speed();
     early_arc_capture_encoder_paths();
     curve_boundaries();
     narrow_task();
@@ -2113,6 +2216,7 @@ int main(void)
     task_third_column();
     missed_corner();
     bar_noise();
+    double_stripe_min_gap();
     island_entry_sync_and_recovery();
     island2_entry_gaps();
     ring_capture_boundary();
@@ -2123,6 +2227,7 @@ int main(void)
     skewed_left_sign();
     test_marker_guard();
     test_marker_single_sensor();
+    sign_clear_outer_recovery();
     test_settle();
     test_resume();
     test_stop();

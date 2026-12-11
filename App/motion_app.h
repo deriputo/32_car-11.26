@@ -47,6 +47,9 @@ bool MOTION_StartArc(bool turn_right, float radius_cm, float angle_deg, float ou
 /* 启动定角转向：spin_in_place=false 单轮转弯(直角弯)，true 原地正反转(180°掉头) */
 bool MOTION_StartTurn(bool turn_right, float angle_deg, bool spin_in_place,
                       bool capture_center_line, float min_blind_deg);
+/* 启动单轮定点转弯，外轮使用调用方指定的目标轮速。 */
+bool MOTION_StartPivot(bool turn_right, float angle_deg, float outer_speed_pps,
+                       bool capture_center_line, float min_blind_deg);
 
 /* 在 20ms PID 节拍中步进执行当前运动原语，返回左右轮驱动指令 */
 MotionOutput MOTION_Update(uint32_t left, uint32_t right, uint8_t black_mask);

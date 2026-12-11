@@ -22,14 +22,14 @@ typedef enum {
 
 typedef struct {
     MissionState first, next;
-    float sign_min_cm;
+    float sign_min_cm, pivot_pps;
     bool right;
 } TurnPlan;
 
 static const TurnPlan turn_plans[] = {
-    {TRK_RIGHT_FIND_SIGN, TRK_LEFT1_FIND_SIGN, RIGHT_SIGN_AFTER_CURVE_CM, true},
-    {TRK_LEFT1_FIND_SIGN, TRK_LEFT2_FIND_SIGN, LEFT1_SIGN_AFTER_TURN_CM, false},
-    {TRK_LEFT2_FIND_SIGN, TRK_ISLAND1_FIND, LEFT2_SIGN_AFTER_TURN_CM, false},
+    {TRK_RIGHT_FIND_SIGN, TRK_LEFT1_FIND_SIGN, RIGHT_SIGN_AFTER_CURVE_CM, CORNER_90_PIVOT_PPS, true},
+    {TRK_LEFT1_FIND_SIGN, TRK_LEFT2_FIND_SIGN, LEFT1_SIGN_AFTER_TURN_CM, CORNER_90_PIVOT_PPS, false},
+    {TRK_LEFT2_FIND_SIGN, TRK_ISLAND1_FIND, LEFT2_SIGN_AFTER_TURN_CM, LEFT2_CORNER_PIVOT_PPS, false},
 };
 
 static struct {
@@ -506,8 +506,8 @@ static MissionOutput read_task(const MissionSample *sample)
         const uint32_t rhs = task->full_ticks[1] * task->bar_ticks[0];
         const bool first_is_middle = lhs != rhs ? lhs > rhs :
             task->width_pulses[0] != task->width_pulses[1] ?
-                task->width_pulses[0] > task->width_pulses[1] :
-                task->width_ticks[0] >= task->width_ticks[1];
+                task->width_pulses[0] < task->width_pulses[1] :
+                task->width_ticks[0] <= task->width_ticks[1];
         report_task_code(first_is_middle ? 1U : 2U);
         if (clean_white) {
             mission.mark_l = task->bar2_end_l;
@@ -633,7 +633,8 @@ static MissionOutput step_pivot(const TurnPlan *plan, const MissionSample *sampl
 
 static MissionOutput start_pivot(const TurnPlan *plan, const MissionSample *sample)
 {
-    if (!MOTION_StartTurn(plan->right, CORNER_90_MAX_DEG, false, true, CORNER_90_MIN_BLIND_DEG))
+    if (!MOTION_StartPivot(plan->right, CORNER_90_MAX_DEG, plan->pivot_pps,
+                           true, CORNER_90_MIN_BLIND_DEG))
         return fault();
     turn_transition(plan, TURN_PIVOT);
     return step_pivot(plan, sample);
@@ -648,9 +649,11 @@ static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *samp
     // 单外侧探头可能仍压着中心线，交给循迹 PID 纠偏。
     const bool sign_pattern = mask == 15U || side_pattern(mask);
     const bool within_clear = cm < SIGN_CLEAR_CM;
+    const bool last_outer = mission.last_mask == 0x01U || mission.last_mask == 0x08U;
     // 若标志跨过里程门槛，仍等重新看到中心线再开放直角检测。
+    // 单外侧丢线期间不靠全白样本解锁，给普通救车留出确认时间。
     if (within_clear && sign_pattern) mission.sign_center_seen = false;
-    if (within_clear || mask != 0U) mission.sign_clear_white_ticks = 0U;
+    if (within_clear || mask != 0U || last_outer) mission.sign_clear_white_ticks = 0U;
     else if (mission.sign_clear_white_ticks < SIGN_CLEAR_WHITE_TICKS) ++mission.sign_clear_white_ticks;
     if (is_plain_center(mask) || mission.sign_clear_white_ticks >= SIGN_CLEAR_WHITE_TICKS)
         mission.sign_center_seen = true;
@@ -686,6 +689,7 @@ static MissionOutput find_corner(const TurnPlan *plan, const MissionSample *samp
     }
     if (mask == 0U) {
         if (corner_armed && mission.corner_candidate) return track(false);
+        if (!corner_armed && last_outer) return track_or_recover(sample);
         return white_straight(sample, SIGN_CLEAR_PPS);
     }
     const bool reset = mission.sign_holding_straight;
@@ -785,6 +789,11 @@ static bool double_bar(const MissionSample *sample, float cm)
         }
         break;
     case SEEK_SECOND:
+        if (black && cm - mission.first_bar_cm < DOUBLE_LINE_MIN_GAP_CM) {
+            mission.bars = LEAVE_FIRST;
+            mission.turn_streak = 0U;
+            break;
+        }
         return turn_confirmed(black, DOUBLE_LINE_TICKS);
     }
     return false;

@@ -73,6 +73,8 @@
 #define CORNER_90_TICKS               2U
 #define CORNER_90_ADVANCE_CM        2.0f
 #define CORNER_90_ADVANCE_PPS      28.0f
+#define CORNER_90_PIVOT_PPS        38.0f
+#define LEFT2_CORNER_PIVOT_PPS     28.0f
 #define CORNER_90_MAX_DEG         145.0f
 #define CORNER_90_MIN_BLIND_DEG    65.0f
 
@@ -80,6 +82,7 @@
 #define ISLAND1_MIN_CM             0.0f
 #define ISLAND2_MIN_CM           120.0f
 #define DOUBLE_LINE_TICKS            2U
+#define DOUBLE_LINE_MIN_GAP_CM     4.0f
 #define DOUBLE_LINE_MAX_GAP_CM    15.0f
 #define DOUBLE_LINE_PPS           36.0f
 #define ISLAND_ENTRY_CM            2.0f
@@ -88,9 +91,9 @@
 #define ISLAND_RING_BLIND_DEG    318.0f
 #define ISLAND_RING_CAPTURE_TICKS   3U
 #define ISLAND_RING_MAX_DEG      375.0f
-#define ISLAND_RING_OUTER_PPS     45.0f
-#define ISLAND_MID_ALIGN_CM        5.0f
-#define ISLAND_EXIT_CALM_CM       20.0f
+#define ISLAND_RING_OUTER_PPS     50.0f
+#define ISLAND_MID_ALIGN_CM        3.0f
+#define ISLAND_EXIT_CALM_CM       10.0f
 #define ISLAND_ALIGN_PROBE_CM      6.0f
 #define ISLAND_ALIGN_RECENTER_CM   2.0f
 #define ISLAND_ALIGN_MAX_CM       28.0f
