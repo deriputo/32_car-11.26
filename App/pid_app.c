@@ -145,7 +145,7 @@ void PID_ResetControllers(void)
     target_right = 0.0f;
 }
 
-static float track_targets(const BtControlSample *control, bool line_valid, float cruise_pps)
+static float track_targets(const BtControlSample *control, bool line_valid, float cruise_pps, bool limit_turn)
 {
     const float cruise = cruise_pps > 0.0f ? cruise_pps : CRUISE_SPEED_PPS;
     if (!line_valid) {
@@ -158,6 +158,7 @@ static float track_targets(const BtControlSample *control, bool line_valid, floa
     const float base = fmaxf(0.0f, cruise - STEERING_SLOWDOWN_K * fabsf(control->line_error));
     const float limit = fminf(base, MAX_TARGET_SPEED_PPS - base);
     turn = fminf(limit, fmaxf(-limit, turn));
+    if (limit_turn) turn = fminf(6, fmaxf(-6, turn));
     target_left = base + turn;
     target_right = base - turn;
     return turn;
@@ -224,7 +225,7 @@ void PID_Task(void)
         }
         switch (output.drive) {
         case MISSION_TRACK:
-            control.turn = track_targets(&control, line_valid, output.cruise_pps);
+            control.turn = track_targets(&control, line_valid, output.cruise_pps, output.limit_turn);
             speed_loop = true;
             break;
         case MISSION_WHEELS:

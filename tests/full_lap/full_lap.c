@@ -100,15 +100,15 @@ static void command(const char *commands)
 }
 
 // 记录任务输出供断言，所有采样均经真实 PID_Task 和 BT_ApplyDrive。
-#define MISSION_UpdateAuto1 mission_update_impl
-#include "mission_app.c"
-#undef MISSION_UpdateAuto1
+#include "mission_internal.h"
+#include <math.h>
+MissionOutput __real_MISSION_UpdateAuto1(const MissionSample *input);
 static MissionSample trace;
 static MissionOutput actual;
-MissionOutput MISSION_UpdateAuto1(const MissionSample *input)
+MissionOutput __wrap_MISSION_UpdateAuto1(const MissionSample *input)
 {
     trace = *input;
-    actual = mission_update_impl(input);
+    actual = __real_MISSION_UpdateAuto1(input);
     return actual;
 }
 
@@ -125,6 +125,14 @@ static MissionOutput observe_raw(uint8_t levels, uint32_t dl, uint32_t dr)
     const unsigned before = drive_calls;
     PID_Task();
     assert(!sample_pending);
+#ifdef TRACE_LAP
+    const MissionDiag d = MISSION_Diagnostics();
+    printf("T %u %u %u %u %u %u %u %u %u %u %u %u %a %a %a %a %a %a %a %u %u\n",
+           ms, trace.left, trace.right, trace.mask, d.stage, d.angle_deg, d.capture_ticks,
+           d.stop_reason, d.capture_kind, d.recovering, actual.drive, actual.reset_steering,
+           actual.wheels.left, actual.wheels.right, actual.cruise_pps, target_left,
+           target_right, left_motor, right_motor, actual.limit_turn, MOTION_GetResult());
+#endif
     if (actual.drive == MISSION_BRAKE) {
         assert(drive_calls == before + 2 && left_motor == 0 && right_motor == 0);
         assert(target_left == 0 && target_right == 0);
@@ -213,16 +221,17 @@ static void short_outer_white_gaps(void)
         for (unsigned side = 0; side < sizeof edges / sizeof edges[0]; ++side) {
             enter(stages[i]);
             const uint32_t distance = stages[i] == TRK_START_TO_DASH
-                ? (uint32_t)ceilf(60.0f * WHEEL_PULSES_PER_CM) : 1U;
+                ? (uint32_t)ceilf(54.0f * WHEEL_PULSES_PER_CM) : 1U;
             assert(observe(edges[side][0], distance, distance).drive == MISSION_TRACK);
             const float left = target_left, right = target_right;
             for (unsigned tick = 0; tick < 2U; ++tick) {
-                assert(observe(0, 1, 1).drive == MISSION_TRACK);
+                const unsigned step = stages[i] == TRK_START_TO_DASH ? 0U : 1U;
+                assert(observe(0, step, step).drive == MISSION_TRACK);
                 assert(target_left == left && target_right == right && !MOTION_IsActive());
             }
-            assert(observe(edges[side][1], 1, 1).drive == MISSION_TRACK);
+            assert(observe(edges[side][1], 0, 0).drive == MISSION_TRACK);
             assert(mission.state == stages[i] && !mission.recovering && !MOTION_IsActive());
-            assert(observe(edges[side][0], 1, 1).drive == MISSION_TRACK);
+            assert(observe(edges[side][0], 0, 0).drive == MISSION_TRACK);
             lose_line_to_recover();
             assert(mission.state == stages[i]);
             assert(target_left == (side == 0U ? 0.0f : MOTION_PIVOT_PPS));
@@ -311,10 +320,10 @@ static void through_curve(bool narrow)
         assert(mission.state == TRK_CROSS_CURVE_GAP);
         const MissionOutput captured = observe(narrow ? 2 : 6, 4, 7);
         assert(captured.drive == MISSION_WHEELS && !captured.reset_steering);
-        assert(target_left == (narrow ? 19.0f : 28.0f) * CURVE_SPEED_SCALE);
-        assert(target_right == (narrow ? 32.0f : 30.0f) * CURVE_SPEED_SCALE);
+        assert(target_left == (narrow ? 19.0f : 28.0f) * (i == 7 ? CURVE_EXIT_SCALE : CURVE_SPEED_SCALE));
+        assert(target_right == (narrow ? 32.0f : 30.0f) * (i == 7 ? CURVE_EXIT_SCALE : CURVE_SPEED_SCALE));
     }
-    assert(observe(6, 17, 17).drive == MISSION_WHEELS);
+    assert(observe(6, 9, 9).drive == MISSION_WHEELS);
     assert(mission.state == TRK_CURVE_DASH);
     const MissionOutput out = observe(6, 1, 1);
     assert(mission.state == TRK_RIGHT_FIND_SIGN);
@@ -325,6 +334,43 @@ static void assert_speed(MissionOutput out, float speed)
 {
     assert(out.drive == MISSION_WHEELS && !out.wheels.direct_pwm);
     assert(out.wheels.left == speed && out.wheels.right == speed);
+}
+
+static void start_dash_side_pull(void)
+{
+    const uint8_t edges[] = {0x01U, 0x08U};
+    for (unsigned side = 0; side < sizeof edges; ++side) {
+        enter(TRK_START_TO_DASH);
+        assert(actual.cruise_pps == 25.0f && target_left == 25.0f && target_right == 25.0f);
+        assert(observe(6, 54, 54).cruise_pps == 25.0f);
+        assert(target_left == 25.0f && target_right == 25.0f);
+        assert_speed(observe(0, 0, 0), 25.0f);
+        assert(observe(6, 1, 1).cruise_pps == 0.0f);
+        assert(target_left == 35.0f && target_right == 35.0f);
+        assert_speed(observe(0, 0, 0), 35.0f);
+        observe(edges[side], 0, 0);
+        for (unsigned tick = 0; tick < 6; ++tick) {
+            assert(observe(0, tick != 0U, tick != 0U).drive == MISSION_WHEELS);
+            assert(target_left == (side == 0U ? 25.0f : 35.0f));
+            assert(target_right == (side == 0U ? 35.0f : 25.0f));
+            assert(mission.state == TRK_START_TO_DASH && !mission.recovering && !MOTION_IsActive());
+        }
+        const MissionOutput caught = observe(6, 1, 1);
+        assert(caught.drive == MISSION_TRACK && caught.reset_steering && !mission.gliding);
+        assert(target_left == 35.0f && target_right == 35.0f);
+        assert_speed(observe(0, 0, 0), 35.0f);
+    }
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        enter(TRK_START_TO_DASH);
+        observe(0x01U, 55, 55);
+        assert(observe(0, 0, 0).drive == MISSION_WHEELS);
+        if (timeout) ms = mission.glide_start_ms + CENTER_WHITE_MAX_MS - 20U;
+        else assert(observe(0, 29, 29).drive == MISSION_WHEELS);
+        const unsigned step = timeout ? 0U : 1U;
+        assert(observe(0, step, step).drive == MISSION_BRAKE);
+        assert(mission.state == TRK_FAULT && left_motor == 0.0f && right_motor == 0.0f);
+    }
+    puts("PASS start dash: 25/35 pps cruise boundary, directional pull from 55 cm, distance and time limits");
 }
 
 static void see_sign(const TurnPlan *plan)
@@ -360,7 +406,7 @@ static void skewed_left_sign(void)
     for (unsigned i = 0; i < sizeof line_masks; ++i) {
         assert(observe(line_masks[i], 0, 0).drive == MISSION_TRACK);
         assert(observe(line_masks[i], 0, 0).drive == MISSION_TRACK);
-        assert(mission.state == TRK_LEFT1_FIND_SIGN && mission.turn_streak == 0U);
+        assert(mission.state == TRK_LEFT1_FIND_SIGN && mission.sign_history == 0U);
     }
 
     assert_speed(observe(0x07U, 0, 0), SIGN_CRUISE_PPS);
@@ -389,7 +435,7 @@ static void flash_and_clear(const TurnPlan *plan)
 
 static void stage_cruise_limits(void)
 {
-    const MissionState defaults[] = {TRK_START_TO_DASH, TRK_S_CURVE};
+    const MissionState defaults[] = {TRK_S_CURVE};
     for (unsigned i = 0; i < sizeof defaults / sizeof defaults[0]; ++i) {
         enter(defaults[i]);
         assert(actual.cruise_pps == 0.0f && target_left == 35.0f && target_right == 35.0f);
@@ -416,8 +462,9 @@ static void stage_cruise_limits(void)
         see_sign(plan);
         settle(plan);
         flash_and_clear(plan);
+        if (plan->right) { assert_speed(observe(6, 1, 1), 28); continue; }
         assert(observe(0x06U, 1, 1).drive == MISSION_TRACK);
-        assert(actual.cruise_pps == 0.0f && target_left == 35.0f && target_right == 35.0f);
+        assert(actual.cruise_pps == 28.0f && target_left == 28.0f && target_right == 28.0f);
     }
 
     const struct {
@@ -457,19 +504,19 @@ static void stage_cruise_limits(void)
 static void start_corner(const TurnPlan *plan, bool narrow_line)
 {
     const uint8_t side = plan->right ? RIGHT_90_MASK_WIDE : LEFT_90_MASK_WIDE;
-    const uint32_t clear = (uint32_t)ceilf(SIGN_CLEAR_CM * WHEEL_PULSES_PER_CM);
+    const uint32_t clear = (uint32_t)ceilf((plan->right ? RIGHT_FALLBACK_CM : SIGN_CLEAR_CM) * WHEEL_PULSES_PER_CM);
     assert_speed(observe(side, 1, 1), SIGN_CLEAR_PPS);
     assert_speed(observe(side, 1, 1), SIGN_CLEAR_PPS);
     assert(mission.state == plan->first + TURN_FIND_CORNER && !MOTION_IsActive());
     if (narrow_line) {
         assert_speed(observe(0, clear - 3U, clear - 3U), SIGN_CLEAR_PPS);
         assert_speed(observe(0, 1, 1), SIGN_CLEAR_PPS);
-        assert(!mission.sign_center_seen && !mission.corner_candidate); // 仅门槛后的全白计数
+        assert(!mission.corner.corner_seen_line);
         next_periods = 2;
         observe(0, 0, 0);
-        assert(!mission.sign_center_seen);
+        assert(!mission.corner.corner_seen_line);
         assert_speed(observe(0, 1, 1), SIGN_CLEAR_PPS);
-        assert(mission.sign_center_seen && !mission.corner_candidate && !MOTION_IsActive());
+        assert(!mission.corner.corner_seen_line && !MOTION_IsActive());
     } else {
         assert(observe(6, clear - 2U, clear - 2U).reset_steering);
     }
@@ -692,6 +739,82 @@ static void task_windows(void)
     }
 }
 
+static void task_fast_gap(void)
+{
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        enter(TRK_TASK_CODE);
+        for (unsigned i = 0; i < 5; ++i) observe(6, 18, 18);
+        const unsigned before = task_frames;
+        assert_speed(observe(0, 0, 0), 35);
+        MissionOutput sync = observe(0, 2, 1);
+        assert(sync.wheels.left < 35 && sync.wheels.right > 35);
+        assert_speed(observe(0, 17, 18), 35);
+        if (mode == 0) {
+            MissionOutput back = observe(2, 0, 0);
+            assert(back.drive == MISSION_TRACK && back.reset_steering && back.cruise_pps == 25);
+            assert(!mission.task.crossing_gap && !mission.gliding);
+            continue;
+        }
+        for (unsigned cm = 20; cm < 38; ++cm) {
+            MissionOutput out = observe(0, 1, 1);
+            assert(mission.state == TRK_TASK_CODE && task_frames == before);
+            if (cm < 25) assert(out.wheels.left == 16 && out.wheels.right == 28);
+            else if (cm < 35) assert(out.wheels.left == 28 && out.wheels.right == 16);
+            else assert_speed(out, 25);
+        }
+        if (mode == 1) {
+            task_bar(7, 2, 1);
+            task_bar(15, 2, 1);
+            assert(saved_task_code == 2 && task_frames == before + 1);
+            continue;
+        }
+        if (mode == 2) ms = mission.glide_start_ms + 2000U - SPEED_SAMPLE_PERIOD_MS;
+        unsigned step = mode == 3;
+        assert(observe(0, step, step).drive == MISSION_BRAKE && mission.state == TRK_FAULT);
+    }
+    puts("PASS fast task gap: sync, gate crossing, sweeps, recapture, code and limits");
+}
+
+static void task_approach_gap(void)
+{
+    const uint8_t centers[] = {0x06U, 0x02U, 0x04U};
+    assert(TASK_GAP_FALLBACK_MIN_CM == 100.0f && TASK_GAP_FALLBACK_CM == 5.0f);
+    for (unsigned i = 0; i < sizeof centers; ++i) {
+        enter(TRK_TASK_CODE);
+        const unsigned before = task_frames;
+        observe(centers[i], 30, 30);
+        const unsigned glide_tick = centers[i] == 0x06U ? 1U : SINGLE_CENTER_WHITE_TICKS;
+        for (unsigned tick = 1; tick < glide_tick; ++tick)
+            assert(observe(0, 0, 0).drive == MISSION_TRACK && !mission.gliding);
+        assert_speed(observe(0, 0, 0), 25.0f);
+        for (unsigned cm = 1; cm <= 24; ++cm) {
+            MissionOutput out = observe(0, 1, 1);
+            assert(out.drive == MISSION_WHEELS);
+            if (cm < 19) assert_speed(out, 25.0f);
+            else if (cm < 22) assert(out.wheels.left == 16 && out.wheels.right == 28);
+            else assert(out.wheels.left == 28 && out.wheels.right == 16);
+            assert(mission.state == TRK_TASK_CODE && !MOTION_IsActive() && task_frames == before);
+        }
+        assert(observe(6, 1, 1).reset_steering);
+        task_bar(7, 2, 1);
+        task_bar(15, 2, 1);
+        assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2 && task_frames == before + 1U);
+    }
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        enter(TRK_TASK_CODE);
+        observe(6, 30, 30);
+        assert_speed(observe(0, 0, 0), 25.0f);
+        assert(observe(0, 27, 27).wheels.left == 28.0f);
+        assert_speed(observe(0, 1, 1), 25.0f);
+        assert_speed(observe(0, 1, 1), 25.0f);
+        if (timeout) ms = mission.glide_start_ms + CENTER_WHITE_MAX_MS - SPEED_SAMPLE_PERIOD_MS;
+        const unsigned step = timeout ? 0U : 1U;
+        assert(observe(0, step, step).drive == MISSION_BRAKE);
+        assert(mission.state == TRK_FAULT && left_motor == 0 && right_motor == 0);
+    }
+    puts("PASS task approach: 19 cm straight, left/right probe, code 2 and both limits");
+}
+
 static void task_fallbacks(void)
 {
     const uint32_t gate = (uint32_t)ceilf(TASK_FALLBACK_MIN_CM * WHEEL_PULSES_PER_CM);
@@ -718,7 +841,8 @@ static void task_fallbacks(void)
 
     enter(TRK_TASK_CODE);
     const uint32_t gap = (uint32_t)ceilf(TASK_GAP_FALLBACK_CM * WHEEL_PULSES_PER_CM);
-    observe(0x06U, gate - gap - 1U, gate - gap - 1U);
+    const uint32_t gap_gate = (uint32_t)ceilf(TASK_GAP_FALLBACK_MIN_CM * WHEEL_PULSES_PER_CM);
+    observe(0x06U, gap_gate - gap - 1U, gap_gate - gap - 1U);
     assert_speed(observe(0, 0, 0), TASK_CRUISE_PPS);
     assert_speed(observe(0, gap, gap), TASK_CRUISE_PPS);
     assert(mission.state == TRK_TASK_CODE && task_frames == before + 1U);
@@ -729,7 +853,7 @@ static void task_fallbacks(void)
 
     const MissionOutput cross_gap = observe(0, 1, 1);
     assert(cross_gap.drive == MISSION_WHEELS && MOTION_IsActive());
-    assert(mission.state == TRK_CROSS_CURVE_GAP && !mission.curve_arc_tightened);
+    assert(mission.state == TRK_CROSS_CURVE_GAP && mission.curve.phase == CURVE_NORMAL);
     assert(target_right == CURVE_DASH_OUTER_PPS && target_left > 0.0f && target_left < target_right);
     assert(mission.mark_l == trace.left && mission.mark_r == trace.right);
     assert(saved_task_code == TASK_FALLBACK_CODE && task_frames == before + 2U);
@@ -854,20 +978,27 @@ static void front_seven(unsigned code, bool narrow)
 static void test_marker_guard(void)
 {
     const TurnPlan *plan = &turn_plans[0];
-    const uint32_t clear = (uint32_t)ceilf(12.0f * WHEEL_PULSES_PER_CM);
-    const uint32_t clear_max = (uint32_t)ceilf(20.0f * WHEEL_PULSES_PER_CM);
+    assert(SIGN_CLEAR_CM == 10.0f && SIGN_CLEAR_PPS == 28.0f);
+    const uint32_t clear = (uint32_t)ceilf((plan->right ? RIGHT_FALLBACK_CM : SIGN_CLEAR_CM) * WHEEL_PULSES_PER_CM);
     enter(plan->first);
     see_sign(plan);
     settle(plan);
     flash_and_clear(plan);
-    // 标志后沿的单边掩码跨过 12 cm，看到中心线前仍须直行。
+    // Ignore the second stripe and its tail before 10 cm.
     const uint8_t side = RIGHT_90_MASK_WIDE;
-    assert_speed(observe(side, clear - 2U, clear - 2U), SIGN_CLEAR_PPS);
-    for (unsigned tick = 0; tick < 3U; ++tick) {
-        assert_speed(observe(side, 1, 1), SIGN_CLEAR_PPS);
-        assert(mission.state == TRK_RIGHT_FIND_CORNER && !mission.corner_candidate && !MOTION_IsActive());
+    assert_speed(observe(6, 2, 2), SIGN_CLEAR_PPS);
+    assert_speed(observe(0x0FU, 3, 3), 28.0f);
+    assert_speed(observe(0x0FU, 0, 0), 28.0f);
+    assert(!mission.corner.corner_seen_line && !MOTION_IsActive());
+    assert_speed(observe(0x0FU, clear - 6U, clear - 6U), 28.0f);
+    assert(!mission.corner.corner_seen_line && !MOTION_IsActive());
+    for (unsigned tick = 0; tick < 2U; ++tick) {
+        assert_speed(observe(side, 0, 0), 28.0f);
+        assert(!mission.corner.corner_seen_line && mission.turn_streak == 0U && !MOTION_IsActive());
     }
-    assert(observe(0x06U, 1, 1).reset_steering && mission.sign_center_seen);
+    assert_speed(observe(side, 1, 1), CORNER_90_ADVANCE_PPS);
+    assert(mission.corner.corner_seen_line && mission.turn_streak == 1U);
+    assert(observe(0x06U, 1, 1).reset_steering);
     assert_speed(observe(side, 1, 1), CORNER_90_ADVANCE_PPS);
     assert(mission.state == TRK_RIGHT_FIND_CORNER);
     next_periods = 2;
@@ -880,11 +1011,38 @@ static void test_marker_guard(void)
     see_sign(plan);
     settle(plan);
     flash_and_clear(plan);
-    assert_speed(observe(side, clear_max - 1U, clear_max - 1U), SIGN_CLEAR_PPS);
-    assert(mission.state == TRK_RIGHT_FIND_CORNER && !mission.sign_center_seen);
-    assert(observe(side, 1, 1).drive == MISSION_BRAKE);
+    assert_speed(observe(0, 0, 0), SIGN_CLEAR_PPS);
+    assert_speed(observe(0, 21, 21), SIGN_CLEAR_PPS);
+    assert(observe(0, 10, 10).drive == MISSION_BRAKE);
     assert(mission.state == TRK_FAULT);
-    puts("PASS marker tail across 12 cm gate, center unlock, and 20 cm clearance limit");
+    puts("PASS second stripe ignored before 10 cm, white glide distance guard");
+    puts("PASS second marker at 5 cm, 19 cm right corner gate and center unlock");
+}
+
+static void test_marker_white_until_corner(void)
+{
+    for (unsigned i = 0; i < sizeof turn_plans / sizeof turn_plans[0]; ++i) {
+        const TurnPlan *plan = &turn_plans[i];
+        enter(plan->first);
+        see_sign(plan);
+        settle(plan);
+        flash_and_clear(plan);
+
+        assert_speed(observe(0, 6, 6), SIGN_CLEAR_PPS);
+        for (unsigned cm = 7; cm <= 11; ++cm) {
+            assert_speed(observe(0, 1, 1), SIGN_CLEAR_PPS);
+            assert(mission.state == plan->first + TURN_FIND_CORNER && !MOTION_IsActive());
+            assert(!mission.corner.corner_seen_line);
+        }
+        assert(!mission.corner.corner_seen_line && (plan->right ? mission.gliding : mission.line.white_ticks >= CORNER_LOST_WHITE_TICKS));
+
+        const uint8_t side = plan->right ? RIGHT_90_MASK_WIDE : LEFT_90_MASK_WIDE;
+        assert_speed(observe(side, 9, 9), CORNER_90_ADVANCE_PPS);
+        assert(mission.corner.corner_seen_line && mission.state == plan->first + TURN_FIND_CORNER);
+        assert_speed(observe(side, 1, 1), CORNER_90_ADVANCE_PPS);
+        assert(mission.state == plan->first + TURN_ADVANCE && MOTION_IsActive());
+    }
+    puts("PASS white from 6 to 11 cm holds straight until the real corner");
 }
 
 static void test_marker_single_sensor(void)
@@ -900,46 +1058,51 @@ static void test_marker_single_sensor(void)
 
         // 中心线尚未重新出现时，单外侧读数应由 PID 纠偏。
         const MissionOutput out = observe(outer, clear - 1U, clear - 1U);
-        assert(out.drive == MISSION_TRACK && out.reset_steering);
+        if (plan->right) {
+            assert(out.drive == MISSION_WHEELS && target_right >= 20);
+            observe(outer, 10, 10);
+        } else assert(out.drive == MISSION_TRACK && out.reset_steering);
         assert(plan->right ? target_left > target_right : target_right > target_left);
         assert(observe(outer, 1, 1).drive == MISSION_TRACK);
-        assert(!mission.sign_center_seen && !mission.corner_candidate);
+        assert(mission.corner.corner_seen_line);
         observe(6, 1, 1);
-        assert(mission.sign_center_seen);
+        assert(mission.corner.corner_seen_line);
 
         enter(plan->first);
         see_sign(plan);
         settle(plan);
         flash_and_clear(plan);
         observe(6, clear - 2U, clear - 2U);
-        assert(observe(outer, 1, 1).drive == MISSION_TRACK);
-        assert(!mission.corner_candidate);
+        assert(observe(outer, 1, 1).drive == (plan->right ? MISSION_WHEELS : MISSION_TRACK));
+        assert(!mission.corner.corner_seen_line);
         observe(0, 1, 1);
         observe(0, 1, 1);
         assert(mission.state == plan->first + TURN_FIND_CORNER && !MOTION_IsActive());
 
         // 开放检测后，短暂白缝保留纠偏，回中时应撤销候选。
+        if (plan->right) observe(6, 8, 8);
         observe(outer, 1, 1);
-        assert(mission.corner_candidate);
+        assert(mission.corner.corner_seen_line);
         const float left = target_left, right = target_right;
         for (unsigned tick = 0; tick < 2U; ++tick) {
             assert(observe(0, 1, 1).drive == MISSION_TRACK);
             assert(target_left == left && target_right == right && !MOTION_IsActive());
         }
         assert(observe(plan->right ? 0x04U : 0x02U, 1, 1).drive == MISSION_TRACK);
-        assert(mission.state == plan->first + TURN_FIND_CORNER && !mission.corner_candidate);
+        assert(mission.state == plan->first + TURN_FIND_CORNER && mission.corner.corner_seen_line);
 
+        if (plan->right) observe(outer, 6, 6);
         observe(outer, 1, 1);
-        assert(mission.corner_candidate);
-        for (unsigned tick = 1; tick < CORNER_LOST_WHITE_TICKS; ++tick)
-            assert(observe(0, 0, 0).drive == MISSION_TRACK && !MOTION_IsActive());
-        assert(observe(0, 0, 0).drive == MISSION_WHEELS);
-        assert(mission.state == plan->first + TURN_PIVOT && MOTION_IsActive());
-        assert(target_left == (plan->right ? 38.0f : 0.0f));
-        assert(target_right == (plan->right ? 0.0f : 38.0f));
+        assert(mission.corner.corner_seen_line);
+        for (unsigned tick = 1; tick < CORNER_LOST_WHITE_TICKS; ++tick) {
+            assert(observe(0, 1, 1).drive == MISSION_TRACK);
+            assert(!mission.recovering && !MOTION_IsActive());
+        }
+        assert(observe(0, 1, 1).drive == MISSION_WHEELS);
+        assert(mission.state == plan->first + TURN_PIVOT && !mission.recovering);
         finish_corner(plan);
     }
-    puts("PASS outer-sensor correction holds across a short white gap; four whites start pivot");
+    puts("PASS same-side outer sensor: short gap holds steering, sixth white pivots and advances");
 }
 
 static void sign_clear_outer_recovery(void)
@@ -952,25 +1115,21 @@ static void sign_clear_outer_recovery(void)
         see_sign(plan);
         settle(plan);
         flash_and_clear(plan);
-        assert(mission.last_mask == 0U);
-        assert_speed(observe(0, 0, 0), 38.0f);
+        assert(mission.line.last_mask == 0U);
+        assert_speed(observe(0, 0, 0), SIGN_CLEAR_PPS);
 
-        assert(observe(outer_masks[i], clear, clear).drive == MISSION_TRACK);
-        const float left = target_left, right = target_right;
-        assert(i == 0U ? left < right : left > right);
-        for (unsigned tick = 1; tick < LINE_LOST_TICKS; ++tick) {
-            assert(observe(0, 1, 1).drive == MISSION_TRACK);
-            assert(target_left == left && target_right == right);
-            assert(!mission.sign_center_seen && !mission.gliding && !MOTION_IsActive());
+        observe(6, clear - 6, clear - 6);
+        for (int k=0; k<4; ++k) {
+            observe(outer_masks[i], 0, 0);
+            assert(target_left >= 20 && target_right >= 20);
         }
-        assert(observe(0, 1, 1).drive == MISSION_WHEELS);
-        assert(mission.state == TRK_RIGHT_FIND_CORNER && mission.recovering && MOTION_IsActive());
-        assert(target_left == (i == 0U ? 0.0f : MOTION_PIVOT_PPS));
-        assert(target_right == (i == 0U ? MOTION_PIVOT_PPS : 0.0f));
-        assert(observe(0x06U, 0, 0).reset_steering);
-        assert(mission.state == TRK_RIGHT_FIND_CORNER && !mission.recovering && !MOTION_IsActive());
+        assert(i ? target_left > target_right : target_left < target_right);
+        for (int k=0; k<14; ++k) {
+            observe(k==2 ? outer_masks[1-i] : 0, 1, 1);
+            assert(!mission.recovering && !MOTION_IsActive() && target_left >= 20 && target_right >= 20);
+        }
     }
-    puts("PASS unarmed right sign: initial white goes straight, outer loss holds steering and starts recovery");
+    puts("PASS unarmed right sign: initial white goes straight, outer loss stays bounded before corner");
 }
 
 static void test_settle(void)
@@ -1061,12 +1220,12 @@ static void double_stripe(unsigned distance)
     observe(15, 1, 1);
     observe(15, 1, 1);
     observe(6, 1, 1);
-    observe(6, 1, 1);
-    observe(15, min_gap - 2U, min_gap - 2U);
+    observe(6, 0, 0);
+    observe(15, min_gap - 1U, min_gap - 1U);
     observe(15, 1, 1);
 }
 
-static void ring(bool right, MissionOutput first)
+static void ring(bool right, MissionOutput first, uint8_t capture_mask)
 {
     assert(first.drive == MISSION_WHEELS);
     const float radius = right ? ISLAND_RIGHT_RADIUS_CM : ISLAND_LEFT_RADIUS_CM;
@@ -1074,7 +1233,7 @@ static void ring(bool right, MissionOutput first)
     const float ratio = (radius - half_track) / (radius + half_track);
     const float initial_outer = right ? first.wheels.left : first.wheels.right;
     const float initial_inner = right ? first.wheels.right : first.wheels.left;
-    assert(initial_outer == 50.0f);
+    assert(radius == 10.0f && initial_outer == 58.0f);
     assert(fabsf(initial_inner - initial_outer * ratio) < 0.001f);
 
     const float outer_per_tick = ISLAND_RING_OUTER_PPS * SPEED_SAMPLE_PERIOD_MS / 1000.0f;
@@ -1085,7 +1244,7 @@ static void ring(bool right, MissionOutput first)
     const unsigned edge_tick = (unsigned)ceilf((ISLAND_RING_BLIND_DEG + 12.0f) * ticks_per_deg);
     const unsigned black_tick = (unsigned)ceilf((ISLAND_RING_BLIND_DEG + 16.0f) * ticks_per_deg);
     const unsigned capture_start = (unsigned)ceilf(360.0f * ticks_per_deg);
-    const unsigned capture_tick = capture_start + ISLAND_RING_CAPTURE_TICKS - 1U;
+    const unsigned capture_tick = capture_start + (mission.state == TRK_ISLAND2_FIRST && is_plain_center(capture_mask) ? 2U : ISLAND_RING_CAPTURE_TICKS) - 1U;
     unsigned prev_outer = 0, prev_inner = 0;
 
     for (unsigned tick = 1; tick <= capture_tick; ++tick) {
@@ -1096,14 +1255,14 @@ static void ring(bool right, MissionOutput first)
         prev_outer = total_outer;
         prev_inner = total_inner;
         uint8_t mask = 0U;
-        if (tick == 50U || tick == oblique_tick || tick >= capture_start) mask = 2U;
+        if (tick == 50U || tick == oblique_tick) mask = 2U;
+        if (tick >= capture_start) mask = capture_mask;
         // 过盲区后，外侧探头和全黑都不能提前结束圆环。
         if (tick == edge_tick) mask = 8U;
         if (tick == black_tick) mask = 15U;
         observe(mask, right ? outer : inner, right ? inner : outer);
         if (tick < capture_tick) assert(MOTION_IsActive());
     }
-    assert(actual.reset_steering && !MOTION_IsActive());
 }
 
 static void run_course(unsigned code, bool narrow)
@@ -1120,27 +1279,13 @@ static void run_course(unsigned code, bool narrow)
         double_stripe(narrow ? 0 : (unsigned)plan->min_cm);
         assert(mission.state == plan->find + ENTER_ISLAND);
         assert_speed(actual, DOUBLE_LINE_PPS);
-        ring(right, observe(6, 2, 2));
+        ring(right, observe(6, 2, 2), 0x02U);
         assert(mission.state == plan->find + ALIGN_RINGS);
-        assert(actual.drive == MISSION_TRACK && actual.cruise_pps == SIGN_CRUISE_PPS);
-        assert(target_left + target_right == 2.0f * (SIGN_CRUISE_PPS - 5.0f));
-        if (narrow) {
-            const float left = target_left, right_target = target_right;
-            assert(observe(0, 3, 3).drive == MISSION_TRACK);
-            assert(target_left == left && target_right == right_target && !mission.gliding);
-            MissionOutput sweep = observe(0, 3, 3);
-            assert(sweep.wheels.left < sweep.wheels.right); // 首环在左中探头捕线
-            assert(observe(2, 1, 1).reset_steering);
-            assert(observe(4, 1, 1).drive == MISSION_TRACK && !MOTION_IsActive());
-            assert(observe(7, 1, 1).drive == MISSION_TRACK && !MOTION_IsActive());
-            ring(!right, observe(4, 0, 0));
-        } else {
-            const uint32_t align_pulses = (uint32_t)ceilf(ISLAND_MID_ALIGN_CM * WHEEL_PULSES_PER_CM);
-            const MissionOutput before_align = observe(6, align_pulses - 1U, align_pulses - 1U);
-            assert(before_align.drive == MISSION_TRACK && before_align.cruise_pps == SIGN_CRUISE_PPS);
-            assert(mission.state == plan->find + ALIGN_RINGS && !MOTION_IsActive());
-            ring(!right, observe(6, 1, 1));
-        }
+        observe(6, 1, 1);
+        assert(mission.state == plan->find + SECOND_RING && MOTION_IsActive());
+        assert(actual.drive == MISSION_WHEELS);
+        ring(!right, actual, 0x02U);
+        assert(actual.reset_steering && !MOTION_IsActive());
         assert(mission.state == plan->next);
         assert(actual.drive == MISSION_TRACK && actual.cruise_pps == SIGN_CRUISE_PPS);
     }
@@ -1189,7 +1334,7 @@ static void full_course_narrow(unsigned code)
 
 static void finish_cross_boundaries(void)
 {
-    const uint32_t gate = (uint32_t)ceilf(42.0f * WHEEL_PULSES_PER_CM);
+    const uint32_t gate = (uint32_t)ceilf(FINISH_MIN_CM * WHEEL_PULSES_PER_CM);
     const uint32_t crossing = (uint32_t)ceilf(18.0f * WHEEL_PULSES_PER_CM);
     enter(TRK_FIND_FINISH);
     assert(observe(0x06U, gate - 1U, gate - 1U).cruise_pps == 0.0f);
@@ -1207,24 +1352,58 @@ static void finish_cross_boundaries(void)
     assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
     assert(observe(0x06U, 1, 1).drive == MISSION_BRAKE);
     assert(mission.state == TRK_FINISH_SETTLE && !MOTION_IsActive());
-    puts("PASS finish: detection gate at 42 cm, brake after 18 cm crossing");
+    puts("PASS finish: detection gate at 95 cm, brake after 18 cm crossing");
 }
 
 static void missed_corner(void)
 {
-    const uint8_t masks[][4] = {{14, 12, 8, 15}, {7, 3, 1, 15}};
+    const uint8_t masks[][8] = {
+        {14, 12, 15, 0x06U, 0x02U, 0x04U, 0x01U, 0x08U},
+        {7, 3, 15, 0x06U, 0x02U, 0x04U, 0x01U, 0x08U},
+    };
     const uint32_t clear = (uint32_t)ceilf(SIGN_CLEAR_CM * WHEEL_PULSES_PER_CM);
     for (unsigned i = 0; i < sizeof turn_plans / sizeof turn_plans[0]; ++i) {
         const TurnPlan *plan = &turn_plans[i];
-        for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned j = 0; j < sizeof masks[0]; ++j) {
             enter(plan->first);
             see_sign(plan);
             settle(plan);
             flash_and_clear(plan);
-            observe(6, clear, clear);
-            observe(masks[plan->right ? 0U : 1U][j], 1, 1);
-            for (unsigned tick = 1; tick < CORNER_LOST_WHITE_TICKS; ++tick)
+            const unsigned gate = plan->right ? 25U : clear;
+            observe(6, gate, gate);
+            const uint8_t last_mask = masks[plan->right ? 0U : 1U][j];
+            observe(last_mask, 1, 1);
+            assert(mission.corner.corner_seen_line);
+            assert(mission.state == plan->first + TURN_FIND_CORNER);
+            if (last_mask == (plan->right ? 0x01U : 0x08U)) {
+                lose_line_to_recover();
+                assert(mission.state == plan->first + TURN_FIND_CORNER);
+                assert(target_left == (last_mask == 0x08U ? MOTION_PIVOT_PPS : 0.0f));
+                assert(target_right == (last_mask == 0x01U ? MOTION_PIVOT_PPS : 0.0f));
+                assert(observe(0x06U, 0, 0).reset_steering);
+                assert(mission.state == plan->first + TURN_FIND_CORNER && !MOTION_IsActive());
+                observe(last_mask, 0, 0);
+                assert(observe(0, 0, 0).drive == MISSION_TRACK);
+                next_periods = 2U;
+                lose_line_to_recover();
+                assert(mission.line.last_mask == last_mask && mission.state == plan->first + TURN_FIND_CORNER);
+                assert(target_left == (plan->right ? 0.0f : MOTION_PIVOT_PPS));
+                assert(target_right == (plan->right ? MOTION_PIVOT_PPS : 0.0f));
+                assert(observe(6, 0, 0).reset_steering);
+                assert(!mission.recovering && mission.state == plan->first + TURN_FIND_CORNER);
+                continue;
+            }
+            if (plan->right && (last_mask == 15 || last_mask == 2)) {
+                for (unsigned tick = 0; tick < 6; ++tick) observe(0, 0, 0);
+                assert(mission.state == TRK_RIGHT_FIND_CORNER && !MOTION_IsActive());
+                continue;
+            }
+            assert(CORNER_LOST_WHITE_TICKS == 6U);
+            for (unsigned tick = 1; tick < CORNER_LOST_WHITE_TICKS; ++tick) {
                 assert(observe(0, 0, 0).drive == MISSION_TRACK && !MOTION_IsActive());
+                if (j < 2U)
+                    assert(target_left == CORNER_90_ADVANCE_PPS && target_right == CORNER_90_ADVANCE_PPS);
+            }
             assert(observe(0, 0, 0).drive == MISSION_WHEELS);
             assert(mission.state == plan->first + TURN_PIVOT && MOTION_IsActive());
             const float pivot_pps = plan->first == TRK_LEFT2_FIND_SIGN ? 28.0f : 38.0f;
@@ -1302,8 +1481,10 @@ static void island_entry_sync_and_recovery(void)
     observe(0x0FU, 1, 1);
     assert(mission.bars == LEAVE_FIRST && mission.bar_syncing);
     const uint32_t first_bar_ms = mission.first_bar_ms;
-    assert(observe(0x01U, 1, 1).drive == MISSION_TRACK);
-    lose_line_to_recover();
+    assert(observe(0x01U, 1, 1).drive == MISSION_WHEELS);
+    for (unsigned j = 0; j < LINE_LOST_TICKS; ++j)
+        assert(observe(0, 0, 0).drive == MISSION_WHEELS);
+    assert(mission.recovering && MOTION_IsActive());
     const uint32_t recover_start = ms;
     while (ms - recover_start <= CENTER_WHITE_MAX_MS) {
         assert(observe(0, 0, 0).drive == MISSION_WHEELS);
@@ -1333,26 +1514,28 @@ static void double_stripe_min_gap(void)
         const float first_cm = mission.first_bar_cm;
         const uint32_t first_ms = mission.first_bar_ms;
 
-        // 码盘每轮 1 脉冲/cm，使用 2.0 和 2.5 cm 覆盖实测约 2.2 cm 的抖动。
+        // 双轮脉冲平均计程。1.0 cm 处的反复压线仍属于首条。
         observe(0x06U, 1, 1);
-        observe(0x06U, 1, 1);
+        observe(0x06U, 0, 0);
         assert(mission.bars == SEEK_SECOND);
-        assert_speed(observe(0x0FU, i, 0), SIGN_CRUISE_PPS);
+        assert_speed(observe(0x0FU, 0, 0), SIGN_CRUISE_PPS);
         assert_speed(observe(0x0FU, 0, 0), SIGN_CRUISE_PPS);
         assert(mission.state == plan->find && !MOTION_IsActive());
         assert(mission.bars == LEAVE_FIRST && mission.turn_streak == 0U);
         assert(mission.first_bar_cm == first_cm && mission.first_bar_ms == first_ms);
 
-        observe(0x06U, 1U - i, 1);
+        observe(0x06U, 0, 0);
         observe(0x06U, 0, 0);
         assert(mission.bars == SEEK_SECOND);
-        assert_speed(observe(0x0FU, 1, 1), SIGN_CRUISE_PPS); // 正好 4 cm，开始确认第二条。
+        // 分别在 1.5 cm 和 2.5 cm 开始确认第二条。
+        assert_speed(observe(0x0FU, 1U + i, i), SIGN_CRUISE_PPS);
+        assert(distance_from(&trace, mission.mark_l, mission.mark_r) - first_cm == 1.5f + i);
         assert(mission.bars == SEEK_SECOND && mission.turn_streak == 1U);
         assert(mission.state == plan->find && !MOTION_IsActive());
         assert_speed(observe(0x0FU, 1, 1), DOUBLE_LINE_PPS);
         assert(mission.state == plan->find + ENTER_ISLAND && MOTION_IsActive());
     }
-    puts("PASS both island entries reject first-stripe bounce and accept second stripe from 4 cm");
+    puts("PASS both island entries reject first-stripe bounce and accept second stripe at 1.5 and 2.5 cm");
 }
 
 static void island2_entry_gaps(void)
@@ -1391,12 +1574,12 @@ static void island2_entry_gaps(void)
                     observe(0x06U, 0, 0);
             }
             assert(mission.bars == (seeking ? SEEK_SECOND : LEAVE_FIRST));
-            assert(observe(off_center[i], 0, 0).drive == MISSION_TRACK);
+            assert(observe(off_center[i], 0, 0).drive == (i ? MISSION_TRACK : MISSION_WHEELS));
             const float left = target_left, right = target_right;
-            assert(i == 0U ? left < right : left > right);
+            assert(i == 0U ? left == right : left > right);
             const unsigned recover_ticks = i == 0U ? LINE_LOST_TICKS : SINGLE_SOLID_RECOVER_TICKS;
             for (unsigned tick = 1; tick < recover_ticks; ++tick) {
-                assert(observe(0, 0, 0).drive == MISSION_TRACK);
+                assert(observe(0, 0, 0).drive == (i ? MISSION_TRACK : MISSION_WHEELS));
                 assert(target_left == left && target_right == right && !MOTION_IsActive());
             }
             assert(observe(0, 0, 0).drive == MISSION_WHEELS);
@@ -1465,7 +1648,7 @@ static void ring_capture_boundary(void)
         observe(0x06U, right ? outer : inner, right ? inner : outer);
         for (unsigned tick = 1; tick < ISLAND_RING_CAPTURE_TICKS; ++tick)
             observe(0x06U, 0, 0);
-        assert(mission.ring_line_streak == ISLAND_RING_CAPTURE_TICKS && MOTION_IsActive());
+        assert(mission.ring.streak == ISLAND_RING_CAPTURE_TICKS && MOTION_IsActive());
 
         const uint8_t tail[] = {0x07U, 0x0FU, 0x0EU, 0x04U, 0x04U, 0x00U};
         for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; ++i) {
@@ -1473,7 +1656,7 @@ static void ring_capture_boundary(void)
             observe(tail[i], right ? step : 0U, right ? 0U : step);
             assert(mission.state == TRK_ISLAND1_FIRST && MOTION_IsActive());
         }
-        assert(mission.ring_line_streak == 0U);
+        assert(mission.ring.streak == 0U);
 
         if (right) {
             // 漏拍使之前的样本失效，当前样本作为下一段连续确认的首拍。
@@ -1482,16 +1665,166 @@ static void ring_capture_boundary(void)
             next_periods = 2;
         }
         observe(0x06U, 0, 0);
-        assert(mission.ring_line_streak == 1U && MOTION_IsActive());
+        assert(mission.ring.streak == 1U && MOTION_IsActive());
         for (unsigned tick = 1; tick + 1U < ISLAND_RING_CAPTURE_TICKS; ++tick) {
             observe(0x06U, 0, 0);
             assert(mission.state == TRK_ISLAND1_FIRST && MOTION_IsActive());
         }
-        assert(observe(0x06U, 0, 0).reset_steering);
-        assert(mission.state == TRK_ISLAND1_ALIGN && MOTION_GetResult() == MOTION_LINE);
-        assert(mission.ring_line_streak == 0U);
+        const MissionOutput second = observe(0x06U, 0, 0);
+        assert(second.drive == MISSION_WHEELS && !second.wheels.direct_pwm);
+        assert(mission.state == TRK_ISLAND1_SECOND && MOTION_IsActive());
+        assert((right ? second.wheels.right : second.wheels.left) == ISLAND_RING_OUTER_PPS);
+        assert(mission.ring.streak == 1U);
     }
     puts("PASS ring blind-angle boundary, stripe tail and missed sample filtering, three-sample capture");
+}
+
+static void sweep_checks(void)
+{
+    enter(TRK_START_TO_DASH);
+    observe(2, 85, 85);
+    observe(6, 0, 0);
+    observe(0, 0, 0);
+    assert(observe(0, 6, 6).wheels.left == 16);
+    assert(observe(0, 5, 5).wheels.left == 28);
+    assert_speed(observe(0, 10, 10), 25);
+    assert(observe(6, 0, 0).reset_steering);
+    for (unsigned i = 0; i < 4; ++i) {
+        enter(TRK_ISLAND1_FIND);
+        saved_task_code = 2;
+        double_stripe(5);
+        observe(6, 2, 2);
+        observe(i == 0 ? 8 : i == 1 ? 1 : i == 2 ? 15 : 0, 100, 20);
+        observe(0, 1, 0);
+        observe(6, i >= 2 ? 8 : 2, 0);
+        if (i == 1) assert(mission.state == TRK_ISLAND1_FIRST);
+        else if (i == 2) assert(mission.state == TRK_FAULT && MISSION_Diagnostics().stop_reason == 2);
+        else assert(mission.state == TRK_ISLAND1_SECOND);
+    }
+    puts("PASS dash sweep, ring edge direction, bar guard and limit capture");
+}
+
+static void exit_243(void)
+{
+    assert(exit_speed_scale(300) == 1);
+    assert(fabsf(exit_speed_scale(309)*58 - 53) < 0.01f);
+    assert(fabsf(exit_speed_scale(318)*58 - 48) < 0.01f);
+    assert(fabsf(exit_speed_scale(350)*58 - 42) < 0.01f);
+    enter(TRK_ISLAND2_FIND);
+    saved_task_code = 1;
+    double_stripe(185);
+    observe(6, 2, 2);
+    observe(6, 92, 19);
+    observe(6, 1, 0);
+    assert(mission.state == TRK_ISLAND2_FIRST && MOTION_IsActive());
+    observe(0, 16, 0);
+    assert(mission.state == TRK_FAULT && MISSION_Diagnostics().stop_reason == 2);
+    for (unsigned right=0; right<2; ++right) {
+        for (unsigned mode=0; mode<6; ++mode) {
+            enter(TRK_ISLAND2_FIND);
+            saved_task_code = right ? 1 : 2;
+            double_stripe(185);
+            observe(6, 2, 2);
+            observe(right ? 4 : 2, right ? 95 : 19, right ? 19 : 95);
+            assert(mission.ring.phase == RING_CANDIDATE && MOTION_IsActive());
+            ms += 20;
+            observe(mode == 1 ? 15 : 0, right ? 3 : 0, right ? 0 : 3);
+            ms += 20;
+            if (mode == 2) ms += 120;
+            if (mode == 3) next_periods = 2;
+            observe(right ? 1 : 8, right ? 2 : 0, right ? 0 : 2);
+            if (mode >= 1 && mode <= 3) {
+                assert(mission.ring.phase != RING_SEARCH && MOTION_IsActive());
+                continue;
+            }
+            assert(mission.ring.phase == RING_SEARCH && !MOTION_IsActive());
+            assert(right ? target_left < target_right : target_left > target_right);
+            if (mode == 4 || mode == 5) {
+                if (mode == 4) ms += 400;
+                observe(0, mode == 5 ? 6 : 0, mode == 5 ? 6 : 0);
+                assert(mission.state == TRK_FAULT);
+                continue;
+            }
+            observe(6, 0, 1);
+            assert(mission.state == TRK_ISLAND2_FIRST);
+            observe(6, 0, 0);
+            assert(mission.state == TRK_ISLAND2_ALIGN);
+            observe(6, 1, 1);
+            assert(mission.state == TRK_ISLAND2_SECOND);
+        }
+    }
+    puts("PASS V2.4.3 mirrored missed exit, stripe veto, expiry, sample gap, bounded recovery");
+}
+
+static void exit_sweep_regression(void)
+{
+    for (unsigned right = 0; right <= 1; ++right) {
+        enter(TRK_ISLAND2_FIND);
+        saved_task_code = right ? 1 : 2;
+        double_stripe(185);
+        observe(6, 2, 2);
+        assert(mission.state == TRK_ISLAND2_FIRST);
+        observe(right ? 8 : 1, right ? 101 : 20, right ? 20 : 101);
+        observe(0, right ? 3 : 0, right ? 0 : 3);
+        observe(right ? 4 : 2, right, !right);
+        assert(mission.state == TRK_ISLAND2_ALIGN && mission.capture_kind == 3);
+        observe(6, 1, 1);
+        assert(mission.state == TRK_ISLAND2_SECOND);
+    }
+    for (unsigned j = 0; j < 3; ++j) {
+        const TurnPlan *plan = &turn_plans[j];
+        enter(plan->first);
+        start_pivot(plan, &trace);
+        const unsigned l = plan->right, r = !l;
+        MissionOutput out = observe(0, 13*l, 13*r);
+        assert(out.wheels.left + out.wheels.right == (j == 2 ? 25 : 26));
+        out = observe(0, 4*l, 4*r);
+        assert(out.wheels.left + out.wheels.right == (j == 2 ? 20 : 22));
+        out = observe(l ? 8 : 1, l, r);
+        assert(out.wheels.left + out.wheels.right == (j == 2 ? 18 : 20));
+        out = observe(6, l, r);
+        assert(out.limit_turn && out.cruise_pps == 24 && mission.state == plan->next);
+        for (unsigned k = 0; k < 3; ++k) out = observe(6, 0, 0);
+        assert(!out.limit_turn);
+    }
+    puts("PASS mirrored 344-357-361 island sweep and all three pivot ramps");
+}
+
+static void stable_241(void)
+{
+    enter(TRK_START_TO_DASH);
+    observe(4, 85, 85);
+    for (unsigned i=0; i<3; ++i) observe(6, 0, 0);
+    assert(mission.dash_side == 0);
+    observe(0, 0, 0);
+    assert_speed(observe(0, 6, 6), 30);
+    assert(observe(0, 2, 2).wheels.left == 20);
+    assert(observe(6, 1, 1).reset_steering);
+    const TurnPlan *plan = &turn_plans[0];
+    enter(plan->first);
+    see_sign(plan);
+    settle(plan);
+    flash_and_clear(plan);
+    assert_speed(observe(8, 1, 1), 28);
+    assert_speed(observe(0, 1, 1), 28);
+    assert_speed(observe(5, 1, 1), 28);
+    observe(2, 17, 17);
+    for (unsigned i=0; i<SINGLE_SOLID_RECOVER_TICKS; ++i) {
+        observe(0, 1, 1);
+        assert(mission.state == TRK_RIGHT_FIND_CORNER);
+    }
+    assert(mission.recovering);
+    observe(4, 0, 0);
+    assert(mission.corner.gate == RIGHT_RELOCK && !mission.recovering);
+    observe(8, 1, 1);
+    assert(mission.corner.gate != RIGHT_READY);
+    for (unsigned i=0; i<3; ++i) observe(6, 0, 0);
+    observe(8, 1, 1);
+    assert(mission.corner.gate == RIGHT_READY);
+    for (unsigned i=0; i<CORNER_LOST_WHITE_TICKS; ++i) observe(0, 0, 0);
+    assert(mission.state == TRK_RIGHT_TURN);
+    assert(observe(8, 10, 0).wheels.left == 20);
+    puts("PASS V2.4.1 clear stale direction, isolated outer launch, early white, relock and right pivot");
 }
 
 static void ring_faults(void)
@@ -1580,7 +1913,8 @@ static void launch_and_glide(void)
     const uint8_t single_centers[] = {0x02U, 0x04U};
     for (unsigned i = 0; i < sizeof solid_stages / sizeof solid_stages[0]; ++i) {
         for (unsigned side = 0; side < sizeof single_centers; ++side) {
-            enter(solid_stages[i]);
+            if (solid_stages[i] == TRK_TASK_CODE) first_column(); // Between stripes, keep solid-line recovery.
+            else enter(solid_stages[i]);
             observe(single_centers[side], 0, 0);
             assert(observe(single_centers[side], 0, 0).drive == MISSION_TRACK);
             const float left = target_left, right = target_right;
@@ -1604,7 +1938,7 @@ static void launch_and_glide(void)
     observe(0x02U, 0, 0);
     for (unsigned tick = 1; tick < SINGLE_CENTER_WHITE_TICKS; ++tick)
         assert(observe(0, 0, 0).drive == MISSION_TRACK && !mission.gliding);
-    assert_speed(observe(0, 0, 0), CENTER_WHITE_PPS);
+    assert_speed(observe(0, 0, 0), START_DASH_CRUISE_PPS);
 
     enter(TRK_S_CURVE);
     assert_speed(observe(0, 0, 0), CENTER_WHITE_PPS);
@@ -1643,17 +1977,19 @@ static void recognition_speed_outer_sensor(void)
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         enter(stages[i].state);
         const uint32_t gate = (uint32_t)ceilf(stages[i].gate_cm * WHEEL_PULSES_PER_CM);
-        assert(observe(0x06U, gate, gate).cruise_pps == 25.0f);
+        const float cruise = stages[i].state == TRK_TASK_CODE ? 25.0f : 30.0f;
+        const float outer = (cruise - 15.0f) * 2.0f;
+        assert(observe(0x06U, gate, gate).cruise_pps == cruise);
         const uint8_t outer_masks[] = {0x01U, 0x08U};
         for (unsigned side = 0; side < sizeof outer_masks / sizeof outer_masks[0]; ++side) {
             observe(outer_masks[side], 0, 0);
             const MissionOutput out = observe(outer_masks[side], 0, 0);
-            assert(out.drive == MISSION_TRACK && out.cruise_pps == 25.0f);
-            assert(target_left == (side == 0U ? 0.0f : 20.0f));
-            assert(target_right == (side == 0U ? 20.0f : 0.0f));
+            assert(out.drive == MISSION_TRACK && out.cruise_pps == cruise);
+            assert(target_left == (side == 0U ? 0.0f : outer));
+            assert(target_right == (side == 0U ? outer : 0.0f));
         }
     }
-    puts("PASS task, signs, island entries and finish recognition at 25 pps");
+    puts("PASS task recognition at 25 pps, signs, islands and finish at 30 pps");
 }
 
 static void bluetooth_pivot_speed(void)
@@ -1712,11 +2048,109 @@ static void early_arc_capture_encoder_paths(void)
     assert(mission.state == TRK_CURVE_DASH && MOTION_GetResult() == MOTION_LINE);
     assert(captured.drive == MISSION_WHEELS && !captured.reset_steering);
     assert(target_left == 36.0f * CURVE_SPEED_SCALE && target_right == 16.0f * CURVE_SPEED_SCALE && right_motor > 0.0f);
-    assert(mission.last_mask == 0x08U);
+    assert(mission.line.last_mask == 0x08U);
     const MissionOutput centered = observe(0x06U, 0, 0);
     assert(centered.drive == MISSION_WHEELS && !centered.reset_steering);
     assert(target_left == 28.0f * CURVE_SPEED_SCALE && target_right == 30.0f * CURVE_SPEED_SCALE);
     puts("PASS early arc capture: encoder validation and same-tick curve targets");
+}
+
+static void sign_windows(void)
+{
+    assert(CURVE_DASH_EXIT_SOLID_CM == 10.0f && CURVE_ARC_STOP_DEG == 205.0f);
+    for (unsigned i = 0; i < 5; ++i) {
+        const TurnPlan *plan = &turn_plans[i < 3 ? i : 0];
+        const MissionState start = i < 3 ? plan->first : TRK_CURVE_DASH;
+        for (unsigned gap = 1; gap <= 2; ++gap) {
+            enter(start);
+            if (i < 3) {
+                const unsigned gate = (unsigned)ceilf(plan->sign_min_cm * WHEEL_PULSES_PER_CM);
+                observe(6, gate, gate);
+            } else {
+                observe(6, 80, 110);
+                lose_line();
+                assert(mission.state == TRK_CROSS_CURVE_GAP);
+            }
+            observe(7, i < 3 ? 0 : 4, i < 3 ? 0 : 8);
+            assert(mission.state == start && actual.drive != MISSION_BRAKE);
+            const unsigned step = i == 4 ? 10 : 1;
+            observe(6, step, step);
+            const MissionState waiting = i == 4 ? TRK_RIGHT_FIND_SIGN : start;
+            assert(mission.state == waiting && mission.sign_history == 2U);
+            if (gap == 2) observe(6, 0, 0);
+            observe(14, 0, 0);
+            if (gap == 2) {
+                assert(mission.state == waiting && actual.drive != MISSION_BRAKE);
+            } else {
+                assert(mission.state == plan->first + TURN_SETTLE && actual.drive == MISSION_BRAKE);
+                assert_off();
+                settle(plan);
+            }
+        }
+    }
+    puts("PASS sign windows: all three signs, curve capture and exit handoff");
+}
+
+// 14:18 出圆内冲的短时右外灯由轮速指令推断，40 ms 遥测没有直接拍到。
+// 用 20 ms 合成输入验证控制方向、超时、行程边界和重新捕线。
+static void curve_inside_recovery(void)
+{
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        enter(TRK_CURVE_DASH);
+        observe(6, 25, 41);
+        observe(mode == 1 ? 12 : 8, 0, 0);
+        for (unsigned i = 0; i < CURVE_INSIDE_GAP_TICKS; ++i)
+            observe(0, i % 2, i % 2);
+        assert(mission.curve.phase == CURVE_OPEN && MOTION_IsActive());
+        assert(target_left > target_right && target_right > 0);
+        if (mode == 0) {
+            observe(6, 1, 1);
+            assert(mission.state == TRK_CURVE_DASH && mission.curve.phase == CURVE_FOLLOW);
+            assert(!MOTION_IsActive());
+            lose_line();
+            assert(mission.curve.phase == CURVE_NORMAL);
+            continue;
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            observe(0, i % 2, i % 2);
+            assert(target_left >= target_right && mission.curve.phase == CURVE_OPEN);
+        }
+        assert(target_left == target_right);
+        observe(0, 1, 1);
+        assert(mission.curve.phase == CURVE_WIDE && MOTION_IsActive());
+        assert(target_left < target_right && target_left > 0.7f * target_right);
+        if (mode == 1) {
+            observe(4, 1, 1);
+            assert(mission.state == TRK_CURVE_DASH && !MOTION_IsActive());
+            continue;
+        }
+        if (mode == 2) ms += CURVE_INNER_SEARCH_MS;
+        if (mode == 3) observe(0, 17, 17);  // 前 5 cm 也计入总限距
+        else if (mode == 4) observe(0, 10, 14); // 宽弧到角度上限
+        else observe(0, 0, 0);
+        assert(mission.state == TRK_FAULT && !MOTION_IsActive());
+        assert(left_motor == 0 && right_motor == 0);
+    }
+    enter(TRK_CURVE_DASH);
+    observe(4, 12, 12);
+    for (unsigned i=0; i<CURVE_INSIDE_GAP_TICKS; ++i) observe(0, 0, 0);
+    assert(mission.curve.phase == CURVE_WIDE);
+    observe(0, 10, 14);
+    assert(mission.state == TRK_FAULT && !MOTION_IsActive());
+    enter(TRK_CURVE_DASH);
+    observe(8, 12, 12);
+    next_periods = 2;
+    lose_line();
+    assert(mission.curve.phase == CURVE_NORMAL);
+    enter(TRK_CURVE_DASH);
+    observe(8, 12, 12);
+    for (unsigned i=0; i<CURVE_INSIDE_GAP_TICKS; ++i) observe(0, 0, 0);
+    next_periods = 2;
+    assert_speed(observe(0, 1, 2), CURVE_OPEN_PPS);
+    assert_speed(observe(0, 0, 0), CURVE_OPEN_PPS);
+    observe(6, 1, 1);
+    assert(mission.state == TRK_CURVE_DASH);
+    puts("PASS V2.5 inside drift: correct outward, widen, recapture, expire, limit and reset");
 }
 
 static void curve_boundaries(void)
@@ -1726,7 +2160,7 @@ static void curve_boundaries(void)
     lose_line();
     assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
     const float normal_inner = target_left;
-    assert(target_right == CURVE_DASH_OUTER_PPS && !mission.curve_arc_tightened);
+    assert(target_right == CURVE_DASH_OUTER_PPS && mission.curve.phase == CURVE_NORMAL);
 
     const float pulses_per_deg = 0.01745329252f * WHEEL_TRACK_CM * WHEEL_PULSES_PER_CM;
     const uint32_t standard_limit = (uint32_t)ceilf(CURVE_DASH_GAP_MAX_DEG * pulses_per_deg);
@@ -1737,7 +2171,7 @@ static void curve_boundaries(void)
         enter(TRK_CURVE_DASH);
         observe(0x06U, 12, 12);
         lose_line();
-        assert(target_left == normal_inner && !mission.curve_arc_tightened);
+        assert(target_left == normal_inner && mission.curve.phase == CURVE_NORMAL);
 
         observe(0, 1, 1);
         for (uint32_t diff = 1; diff < standard_limit; ++diff) {
@@ -1747,9 +2181,9 @@ static void curve_boundaries(void)
         }
         const MissionOutput handoff = observe(0, 0, 1);
         assert(handoff.drive == MISSION_WHEELS && mission.state == TRK_CROSS_CURVE_GAP);
-        assert(MOTION_IsActive() && mission.curve_arc_tightened);
-        assert(handoff.wheels.right == CURVE_DASH_OUTER_PPS);
-        assert(fabsf(handoff.wheels.left - recover_ratio * CURVE_DASH_OUTER_PPS) < 0.001f);
+        assert(MOTION_IsActive() && mission.curve.phase == CURVE_TIGHT);
+        assert(handoff.wheels.right == CURVE_EXIT_PPS);
+        assert(fabsf(handoff.wheels.left - recover_ratio * CURVE_EXIT_PPS) < 0.001f);
         assert(left_motor > 0.0f && right_motor > 0.0f);
 
         if (find_line) {
@@ -1773,9 +2207,9 @@ static void curve_boundaries(void)
     assert(trace.line_error == -3.0f);
     lose_line();
     assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
-    assert(target_right == CURVE_DASH_OUTER_PPS && target_left < normal_inner);
-    assert(mission.curve_arc_tightened);
-    assert(fabsf(target_left - recover_ratio * CURVE_DASH_OUTER_PPS) < 0.001f);
+    assert(target_right == CURVE_EXIT_PPS && target_left < normal_inner);
+    assert(mission.curve.phase == CURVE_TIGHT);
+    assert(fabsf(target_left - recover_ratio * CURVE_EXIT_PPS) < 0.001f);
 
     const uint32_t pulse_diff = (uint32_t)ceilf(
         75.0f * 0.01745329252f * WHEEL_TRACK_CM * WHEEL_PULSES_PER_CM);
@@ -1791,11 +2225,11 @@ static void curve_boundaries(void)
         lose_line();
         assert(mission.state == TRK_CROSS_CURVE_GAP);
         observe(0x07U, 4, 8);
-        assert(mission.state == TRK_CURVE_DASH && mission.curve_sign_streak == 1);
+        assert(mission.state == TRK_CURVE_DASH && mission.sign_history == 1);
         next_periods = gap ? 2U : 1U;
         observe(15, 1, 1);
         if (gap) {
-            assert(mission.state == TRK_CURVE_DASH && mission.curve_sign_streak == 1);
+            assert(mission.state == TRK_CURVE_DASH && mission.sign_history == 1);
             observe(15, 0, 0);
         }
         assert(mission.state == TRK_RIGHT_SETTLE && actual.drive == MISSION_BRAKE);
@@ -1816,18 +2250,19 @@ static void curve_boundaries(void)
     };
     for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; ++i) {
         assert(observe(targets[i].mask, 1, 1).drive == MISSION_WHEELS);
-        assert(target_left == targets[i].left * 0.85f && target_right == targets[i].right * 0.85f);
+        assert(target_left == targets[i].left * CURVE_SPEED_SCALE && target_right == targets[i].right * CURVE_SPEED_SCALE);
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
-        assert(target_left == targets[i].left * 0.85f && target_right == targets[i].right * 0.85f);
+        assert(target_left == targets[i].left * CURVE_SPEED_SCALE && target_right == targets[i].right * CURVE_SPEED_SCALE);
         assert(mission.state == TRK_CURVE_DASH && !MOTION_IsActive());
     }
     next_periods = 2;
-    assert(observe(0, 0, 0).drive == MISSION_WHEELS && mission.last_mask == 0U);
+    assert(observe(0, 0, 0).drive == MISSION_WHEELS && mission.line.last_mask == 0U);
     assert(target_left == 28.0f * CURVE_SPEED_SCALE && target_right == 30.0f * CURVE_SPEED_SCALE);
 
     enter(TRK_CURVE_DASH);
     observe(0x04U, 12, 12);
-    for (unsigned tick = 1; tick < CURVE_INSIDE_WHITE_TICKS; ++tick) {
+    assert(CURVE_INSIDE_GAP_TICKS == 4U && CURVE_GAP_WHITE_TICKS == 2U);
+    for (unsigned tick = 1; tick < CURVE_INSIDE_GAP_TICKS; ++tick) {
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
         assert(target_left == 30.0f * CURVE_SPEED_SCALE && target_right == 24.0f * CURVE_SPEED_SCALE);
         assert(mission.state == TRK_CURVE_DASH && !mission.gliding && !MOTION_IsActive());
@@ -1837,7 +2272,7 @@ static void curve_boundaries(void)
 
     enter(TRK_CURVE_DASH);
     observe(0x02U, 12, 12);
-    for (unsigned tick = 1; tick < SINGLE_CENTER_WHITE_TICKS; ++tick) {
+    for (unsigned tick = 1; tick < CURVE_GAP_WHITE_TICKS; ++tick) {
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
         assert(target_left == 19.0f * CURVE_SPEED_SCALE && target_right == 32.0f * CURVE_SPEED_SCALE);
         assert(mission.state == TRK_CURVE_DASH && !MOTION_IsActive());
@@ -1853,23 +2288,47 @@ static void curve_boundaries(void)
     for (unsigned i = 0; i < sizeof inside_outer_masks; ++i) {
         enter(TRK_CURVE_DASH);
         assert(observe(inside_outer_masks[i], 12, 12).drive == MISSION_WHEELS);
-        for (unsigned tick = 1; tick < CURVE_INSIDE_OUTER_WHITE_TICKS; ++tick) {
+        for (unsigned tick = 1; tick < CURVE_INSIDE_GAP_TICKS; ++tick) {
             assert(observe(0, 1, 1).drive == MISSION_WHEELS);
             assert(target_left == 36.0f * CURVE_SPEED_SCALE && target_right == 16.0f * CURVE_SPEED_SCALE);
             assert(mission.state == TRK_CURVE_DASH && !MOTION_IsActive());
         }
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
         assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
-        assert(!mission.curve_arc_tightened);
-        assert(target_left == normal_inner && target_right == CURVE_DASH_OUTER_PPS);
+        assert(mission.curve.phase == CURVE_OPEN);
+        assert(target_left > target_right && target_right > 0);
     }
 
     const uint32_t stop_diff = (uint32_t)ceilf(CURVE_ARC_STOP_DEG * pulses_per_deg);
     const uint32_t sign_inner = (180U - stop_diff) / 2U;
     enter(TRK_CURVE_DASH);
     observe(0x0EU, sign_inner, sign_inner + stop_diff); // 约 90 cm，验证右标计数交接
-    assert(mission.state == TRK_RIGHT_FIND_SIGN && mission.turn_streak == 1U);
-    assert(observe(15, 1, 1).drive == MISSION_BRAKE && mission.state == TRK_RIGHT_SETTLE);
+    assert(mission.state == TRK_CURVE_DASH && mission.sign_history == 0U);
+    assert(observe(6, 1, 1).reset_steering && mission.state == TRK_RIGHT_FIND_SIGN);
+
+    enter(TRK_CURVE_DASH);
+    observe(6, 62, 96); // 79 cm, 34 pulses of difference (~144.3 degrees)
+    assert(observe(6, 10, 10).drive == MISSION_WHEELS);
+    assert(mission.state == TRK_CURVE_DASH);
+    assert(observe(6, 11, 11).reset_steering && mission.state == TRK_RIGHT_FIND_SIGN);
+
+    for (unsigned side = 0; side < 2; ++side) {
+        const uint8_t edge = side ? 8U : 1U;
+        for (uint8_t center = 2; center <= 6; center += 2) {
+            enter(TRK_CURVE_DASH);
+            observe(6, 90, 90);
+            observe(0, 0, stop_diff - 1U);
+            observe(0, 0, 0);
+            assert(mission.state == TRK_CROSS_CURVE_GAP);
+            for (unsigned tick = 0; tick < 2; ++tick) {
+                assert(observe(edge, 1, tick ? 1 : 2).drive == MISSION_WHEELS);
+                assert(mission.state == TRK_CURVE_DASH && MOTION_GetResult() == MOTION_LINE);
+                assert(target_left == (side ? 36.0f : 12.0f) * CURVE_EXIT_SCALE);
+                assert(target_right == (side ? 16.0f : 34.0f) * CURVE_EXIT_SCALE);
+            }
+            assert(observe(center, 1, 1).reset_steering && mission.state == TRK_RIGHT_FIND_SIGN);
+        }
+    }
 
     for (unsigned black = 0; black <= 1; ++black) {
         enter(TRK_CURVE_DASH);
@@ -1877,18 +2336,19 @@ static void curve_boundaries(void)
         observe(0, 0, stop_diff - 1U);
         observe(0, 0, 0);
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
-        assert(curve_turned_deg(&trace) < CURVE_ARC_STOP_DEG && !mission.arc_stopped);
+        assert(curve_turned_deg(&trace) < CURVE_ARC_STOP_DEG);
         assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
         observe(black ? 15 : 0, 0, 1);
-        assert(mission.arc_stopped);
-        assert(!MOTION_IsActive() && MOTION_GetResult() == MOTION_ABORTED);
         if (!black) {
-            assert(mission.state == TRK_CURVE_DASH && actual.drive == MISSION_WHEELS);
-            observe(0, 1, 0); // 量化差暂降回门槛以下，也不能重开左弧
-            assert(!MOTION_IsActive() && mission.arc_stopped);
+            assert(curve_turned_deg(&trace) >= CURVE_ARC_STOP_DEG);
+            assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
+            assert(actual.drive == MISSION_WHEELS && target_left < target_right);
+            observe(0, 1, 1);
+            assert(mission.state == TRK_CROSS_CURVE_GAP && MOTION_IsActive());
             observe(15, 1, 1);
         }
-        assert(mission.state == TRK_RIGHT_FIND_SIGN && mission.turn_streak == 1);
+        assert(!MOTION_IsActive() && MOTION_GetResult() == MOTION_LINE);
+        assert(mission.state == TRK_CURVE_DASH && mission.sign_history == 1);
         observe(15, 0, 0);
         assert(mission.state == TRK_RIGHT_SETTLE);
     }
@@ -1995,11 +2455,11 @@ static void task_interbar_recovery(void)
     observe(0x0FU, 1, 1);
     for (unsigned tick = 0; tick < LINE_LOST_TICKS; ++tick)
         assert_speed(observe(0, 1, 1), TASK_STRIPE_PPS);
-    assert(mission.last_mask == 0x0FU && mission.task.completed == 1U && mission.gliding);
+    assert(mission.line.last_mask == 0x0FU && mission.task.completed == 1U && mission.gliding);
     observe(0x06U, 0, 0);
     for (unsigned tick = 0; tick < LINE_LOST_TICKS; ++tick)
         assert_speed(observe(0, 1, 1), TASK_STRIPE_PPS);
-    assert(mission.last_mask == 0x06U && mission.state == TRK_TASK_CODE && !MOTION_IsActive());
+    assert(mission.line.last_mask == 0x06U && mission.state == TRK_TASK_CODE && !MOTION_IsActive());
     puts("PASS task stripe gaps: centered glide and directional recovery after four whites");
 }
 
@@ -2073,16 +2533,14 @@ static void align_probe_direction(void)
 {
     const uint8_t edge_masks[] = {0x01U, 0x08U};
     const uint32_t probe_start = (uint32_t)ceilf(ISLAND_ALIGN_PROBE_CM * WHEEL_PULSES_PER_CM);
-    const uint32_t first_sweep = (uint32_t)ceilf(LAUNCH_SWEEP_R_CM * WHEEL_PULSES_PER_CM);
-    const uint32_t second_sweep = (uint32_t)ceilf(LAUNCH_SWEEP_L_CM * WHEEL_PULSES_PER_CM);
     const uint32_t recenter = (uint32_t)ceilf(ISLAND_ALIGN_RECENTER_CM * WHEEL_PULSES_PER_CM);
 
     for (unsigned i = 0; i < sizeof edge_masks / sizeof edge_masks[0]; ++i) {
         enter(TRK_ISLAND2_FIND);
         saved_task_code = 1;
         double_stripe((unsigned)ceilf(ISLAND2_MIN_CM * WHEEL_PULSES_PER_CM));
-        ring(true, observe(6, 2, 2));
-        assert(mission.state == TRK_ISLAND2_ALIGN && !mission.align_probe_left);
+        ring(true, observe(6, 2, 2), 0x03U);
+        assert(mission.state == TRK_ISLAND2_ALIGN && mission.align_probe_left);
 
         const bool left_first = i == 0U;
         assert(observe(edge_masks[i], probe_start - 1U, probe_start - 1U).drive == MISSION_TRACK);
@@ -2091,18 +2549,21 @@ static void align_probe_direction(void)
         assert(observe(0, 0, 0).drive == MISSION_TRACK);
         assert(mission.align == ALIGN_TRACK && !mission.gliding);
         assert(target_left == initial_left && target_right == initial_right);
-        const float first_left = left_first ? LAUNCH_PROBE_INNER_PPS : LAUNCH_PROBE_OUTER_PPS;
-        const float first_right = left_first ? LAUNCH_PROBE_OUTER_PPS : LAUNCH_PROBE_INNER_PPS;
+        const float first_left = left_first ? ISLAND_ALIGN_INNER_PPS : ISLAND_ALIGN_OUTER_PPS;
+        const float first_right = left_first ? ISLAND_ALIGN_OUTER_PPS : ISLAND_ALIGN_INNER_PPS;
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
         assert(mission.align == ALIGN_PROBE && mission.align_probe_left == left_first);
-        assert(target_left == first_left && target_right == first_right);
-        assert(observe(0, first_sweep - 1U, first_sweep - 1U).drive == MISSION_WHEELS);
-        assert(target_left == first_left && target_right == first_right);
+        assert(target_left == initial_left && target_right == initial_right);
+        // Preserve the V2.5 encoder stimuli. Three straight centimeters
+        // no longer reverse the turn. The travel cap still ends the sweep.
+        assert(observe(0, 2, 2).drive == MISSION_WHEELS);
+        assert(target_left == initial_left && target_right == initial_right);
+        assert(observe(0, 1, 1).drive == MISSION_WHEELS);
+        assert(mission.align == ALIGN_PROBE && target_left == initial_left && target_right == initial_right);
+        assert(observe(0, 5, 5).drive == MISSION_WHEELS);
+        assert(mission.align == ALIGN_RETURN && target_left == first_right && target_right == first_left);
         assert(observe(0, 1, 1).drive == MISSION_WHEELS);
         assert(target_left == first_right && target_right == first_left);
-        assert(observe(0, second_sweep - 1U, second_sweep - 1U).drive == MISSION_WHEELS);
-        assert(target_left == first_right && target_right == first_left);
-        assert_speed(observe(0, 1, 1), LAUNCH_WHITE_PPS);
 
         const uint8_t recenter_edge = edge_masks[1U - i];
         const uint8_t recenter_inner = left_first ? 0x04U : 0x02U;
@@ -2117,7 +2578,7 @@ static void align_probe_direction(void)
             assert(target_left == recenter_left && target_right == recenter_right);
         }
         assert(observe(recenter_inner, 1, 1).drive == MISSION_TRACK);
-        assert(mission.align == ALIGN_RECENTER && mission.white_ticks == 0U);
+        assert(mission.align == ALIGN_RECENTER && mission.line.white_ticks == 0U);
 
         const uint32_t align_started = mission.align_started_ms;
         const float inner_left = target_left, inner_right = target_right;
@@ -2144,6 +2605,152 @@ static void align_probe_direction(void)
     puts("PASS island 2: white gaps hold steering, prolonged loss reprobes, centered glide and recenter allow second ring");
 }
 
+static void enter_single_center(unsigned island, bool pull_left)
+{
+    const IslandPlan *plan = &islands[island];
+    enter(plan->find);
+    // A right-hand first arc needs a left correction, and vice versa.
+    saved_task_code = pull_left != plan->reverse_order ? 2 : 1;
+    double_stripe((unsigned)plan->min_cm);
+    ring(pull_left, observe(6, 2, 2), pull_left ? 2U : 4U);
+    assert(mission.state == plan->find + ALIGN_RINGS && mission.align == ALIGN_SHORT);
+    assert(mission.align_probe_left == pull_left && !MOTION_IsActive());
+}
+
+static void align_after_arc(void)
+{
+    // Synthetic 20 ms counts. The 14:35 telemetry only samples every other tick.
+    // Inner hit, one outer hit at 80 ms, then white. The previous outer wheel
+    // coasts ahead by three pulses before the correction starts taking effect.
+    static const uint8_t pulses[][2] = {
+        {0,1}, {1,1}, {0,1}, {0,1}, {1,1}, {1,0}, {0,1}, {1,0}, {0,0},
+        {1,0}, {1,0}, {0,0}, {1,0}, {0,0}, {1,0}, {1,0}, {0,0}, {1,0}, {0,0}
+    };
+    for (unsigned island = 0; island < 2; ++island) {
+        for (unsigned left = 0; left < 2; ++left) {
+            enter_single_center(island, left);
+            const uint32_t start = ms;
+            for (unsigned j = 0; j < sizeof pulses / sizeof pulses[0]; ++j) {
+                const uint8_t edge = left ? 1 : 8;
+                observe(j == 3 ? edge : 0, pulses[j][left], pulses[j][!left]);
+                assert(mission.state == islands[island].find + ALIGN_RINGS);
+                assert(left ? target_left < target_right : target_left > target_right);
+                if (j >= 4) assert(mission.align == ALIGN_PROBE);
+                if (j >= 3 && j < 15) assert((left ? target_left : target_right) == 0);
+                if (j >= 15) assert((left ? target_left : target_right) == ISLAND_ALIGN_INNER_PPS);
+            }
+            assert(ms - start == 380);
+            // A real center hit has priority over the turn threshold. The two
+            // following centimeters are still checked before starting arc two.
+            assert(observe(left ? 2 : 4, !left, left).reset_steering);
+            assert(mission.align == ALIGN_RECENTER && !MOTION_IsActive());
+            assert(observe(6, 1, 1).drive == MISSION_TRACK);
+            assert(observe(6, 1, 1).drive == MISSION_WHEELS);
+            assert(mission.state == islands[island].find + SECOND_RING && MOTION_IsActive());
+            assert(mission.ring.right != (bool)left);
+        }
+    }
+    puts("PASS V2.5.1: arc carry-over, single outer hit, delayed recapture, both islands and both directions");
+}
+
+static void align_stopped_run(void)
+{
+    // 14:35 板上保留的首圈捕线和开始搜线计数分别为 (800,959)、(804,965)。
+    // 中间各 20 ms 拍是与 40 ms 遥测和这两个计数点相容的一组模拟输入。
+    static const uint8_t steps[][3] = {
+        // mask, dl, dr
+        {4,0,1}, {0,0,1}, {0,1,1}, {8,0,1}, {8,1,1}, {0,0,0}, {0,1,1},
+        {0,1,0}, {0,0,0}, {0,1,0}, {0,1,0}, {0,0,0}, {0,1,1}, {0,0,0},
+        {0,1,0}, {0,0,0}, {0,0,1}, {0,1,0}, {0,0,0}, {0,1,1}, {0,0,0},
+        {0,0,0}, {0,1,1}, {0,0,0}, {0,1,0}, {0,0,1}, {0,0,0}, {0,1,1}
+    };
+    enter_single_center(0, false);
+    for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
+        observe(steps[i][0], steps[i][1], steps[i][2]);
+        const uint32_t elapsed = ms - mission.align_started_ms;
+        assert(mission.state == TRK_ISLAND1_ALIGN);
+        if (elapsed == 180) {
+            assert(mission.align == ALIGN_PROBE);
+            assert(mission.align_ref_l - mission.mark_l == 4 && mission.align_ref_r - mission.mark_r == 6);
+        }
+        if (elapsed >= 180 && elapsed < 340) assert(target_left == 30 && target_right == 0);
+        if (elapsed >= 340 && elapsed < 560) assert(target_left > target_right && target_right > 0);
+    }
+    assert(mission.align == ALIGN_RETURN && target_left < target_right);
+    observe(0, 1, 2);
+    assert(target_left < target_right);
+    assert(observe(0, 2, 8).drive == MISSION_BRAKE && MISSION_Diagnostics().stop_reason == 5);
+    puts("PASS V2.5.1: 14:35 captured encoder offsets, hold through 360 ms and stop on persistent white");
+}
+
+static void align_sweep_limits(void)
+{
+    for (unsigned left = 0; left < 2; ++left) {
+        const unsigned l = !left, r = left;
+        for (unsigned straight = 0; straight < 2; ++straight) {
+            enter_single_center(0, left);
+            // First reach the search window, then add three pulses of residual
+            // motion. Five pulses of correction only give two net pulses.
+            observe(left ? 1 : 8, 1, 1);
+            observe(0, 2, 2);
+            assert(mission.align == ALIGN_PROBE);
+            if (straight) {
+                observe(0, 6, 6);
+                assert(mission.align == ALIGN_PROBE);
+                observe(0, 1, 1);
+            } else {
+                observe(0, 3 * r, 3 * l);
+                observe(0, 5 * l, 5 * r);
+                assert(mission.align == ALIGN_PROBE && (left ? target_left : target_right) == 0);
+                observe(0, 3 * l, 3 * r);
+            }
+            assert(mission.align == ALIGN_RETURN && (left ? target_left > target_right : target_left < target_right));
+            // The first part of the return may still be moving the wrong way.
+            const unsigned coast = straight ? 0 : 2;
+            observe(0, coast * l, coast * r);
+            if (straight) observe(0, 9, 9);
+            else observe(0, 8 * r, 8 * l);
+            assert(mission.align == ALIGN_RETURN && mission.state == TRK_ISLAND1_ALIGN);
+            assert(target_left != target_right);
+            assert(observe(0, straight || left, straight || !left).drive == MISSION_BRAKE);
+            const MissionDiag d = MISSION_Diagnostics();
+            assert(mission.state == TRK_FAULT && d.stage == TRK_ISLAND1_ALIGN && d.stop_reason == 5);
+        }
+    }
+    puts("PASS V2.5.1: signed net progress and bounded return by travel or wheel difference, no blind straight");
+}
+
+static void align_repeated_gaps(void)
+{
+    enter_single_center(0, false);
+    observe(8, 1, 1);
+    observe(0, 2, 2);
+    const uint32_t last_edge = ms - SPEED_SAMPLE_PERIOD_MS;
+    while (ms - last_edge + SPEED_SAMPLE_PERIOD_MS < ISLAND_ALIGN_PULL_MS) {
+        observe(0, 0, 0);
+        assert(target_left == SIGN_CRUISE_PPS && target_right == 0);
+    }
+    observe(0, 0, 0);
+    assert(ms - last_edge == ISLAND_ALIGN_PULL_MS && target_right == ISLAND_ALIGN_INNER_PPS);
+    // Reacquire and lose the same edge after already spending the original turn.
+    assert(observe(8, 5, 0).reset_steering);
+    for (unsigned i = 0; i < LINE_LOST_TICKS; ++i) observe(0, 0, 0);
+    assert(mission.align == ALIGN_PROBE && target_left > target_right);
+    observe(0, 1, 0);
+    assert(mission.align == ALIGN_PROBE && target_left > target_right);
+    observe(0, 1, 0);
+    assert(mission.align == ALIGN_RETURN && target_left < target_right);
+    // A centered gap may coast briefly but cannot stay in glide indefinitely.
+    assert(observe(6, 0, 0).reset_steering);
+    for (unsigned i = 1; i < LINE_LOST_TICKS; ++i) assert_speed(observe(0, 0, 0), SIGN_CRUISE_PPS);
+    observe(0, 0, 0);
+    assert(!mission.gliding && mission.align == ALIGN_PROBE && target_left > target_right);
+    assert(observe(1, 0, 0).reset_steering);
+    for (unsigned i = 0; i < LINE_LOST_TICKS; ++i) observe(0, 0, 0);
+    assert(mission.align == ALIGN_PROBE && target_left == 0 && target_right == SIGN_CRUISE_PPS);
+    puts("PASS V2.5.1: pull expiry, repeated losses, centered gap limit and fresh opposite edge");
+}
+
 static void align_faults(void)
 {
     const uint32_t probe_start = (uint32_t)ceilf(ISLAND_ALIGN_PROBE_CM * WHEEL_PULSES_PER_CM);
@@ -2152,7 +2759,7 @@ static void align_faults(void)
         enter(TRK_ISLAND1_FIND);
         saved_task_code = 1;
         double_stripe(5);
-        ring(false, observe(6, 2, 2));
+        ring(false, observe(6, 2, 2), 0x03U);
         const uint32_t started = ms;
         assert(observe(0, probe_start, probe_start).drive == MISSION_WHEELS);
         if (stalled) {
@@ -2163,7 +2770,8 @@ static void align_faults(void)
             assert(ms - started == ISLAND_ALIGN_MAX_MS);
         } else {
             const uint32_t remaining = distance_limit - probe_start;
-            assert_speed(observe(0, remaining, remaining), LAUNCH_WHITE_PPS);
+            assert(observe(0, remaining, remaining).drive == MISSION_WHEELS);
+            assert(mission.align == ALIGN_RETURN && target_left != target_right);
             assert(mission.state == TRK_ISLAND1_ALIGN && !MOTION_IsActive());
             assert(observe(0, 1, 0).drive == MISSION_BRAKE);
         }
@@ -2173,9 +2781,185 @@ static void align_faults(void)
     puts("PASS oblique ring capture followed by all white: bounded distance and time");
 }
 
+// 14:58:45 先压左外灯，紧弧扫到短暂的右中灯，随后全白。
+static void cross_inside_gap(void)
+{
+    enter(TRK_CURVE_DASH);
+    observe(1, 86, 102);
+    lose_line();
+    assert(mission.curve.phase == CURVE_TIGHT);
+    observe(4, 3, 8);
+    assert(mission.curve.crossed_inside && !MOTION_IsActive());
+    for (unsigned i = 0; i < CURVE_INSIDE_GAP_TICKS; ++i) observe(0, i % 2, i % 2);
+    assert(mission.curve.phase == CURVE_OPEN && target_left > target_right);
+}
+
+static void curve_inward_momentum(void)
+{
+    cross_inside_gap();
+    const uint32_t start = mission.curve.search_ms;
+    observe(0, 5, 6);
+    assert(mission.curve.phase == CURVE_OPEN && target_left > target_right);
+    observe(0, 1, 0);  // 刚抵消余转，尚未向外
+    assert(mission.curve.phase == CURVE_OPEN && target_left >= target_right);
+    observe(0, 1, 0);
+    assert(mission.curve.phase == CURVE_WIDE && mission.curve.search_ms == start);
+    observe(6, 1, 1);
+    assert(mission.state == TRK_CURVE_DASH && !mission.curve.crossed_inside);
+
+    cross_inside_gap();
+    observe(0, 3, 1);  // 两脉冲已卸掉差速，仍守住最短直行距离
+    assert_speed(actual, CURVE_OPEN_PPS);
+    assert(mission.curve.phase == CURVE_OPEN);
+    observe(0, 3, 3);
+    assert(mission.curve.phase == CURVE_WIDE);
+
+    cross_inside_gap();
+    for (unsigned i = 0; i < 45; ++i) {
+        observe(0, i % 2 == 0 && i < 42, i % 2 == 0 && i < 42);
+        assert(mission.curve.phase == CURVE_OPEN && target_left >= target_right);
+        if (ms - mission.curve.search_ms >= CURVE_BIAS_MS) assert_speed(actual, CURVE_OPEN_PPS);
+    }
+    assert(observe(0, 1, 1).drive == MISSION_BRAKE && !MOTION_IsActive());
+
+    enter(TRK_CURVE_DASH);
+    observe(1, 86, 102);
+    lose_line();
+    observe(4, 1, 2); // 单脉冲量化不能证明紧弧内切
+    for (unsigned i = 0; i < CURVE_INSIDE_GAP_TICKS; ++i) observe(0, 0, 0);
+    assert(mission.curve.phase == CURVE_WIDE);
+    puts("PASS V2.5.2: tight sweep, signed recovery, pulse noise and uninterrupted search budget");
+}
+
+static void curve_exit_gate(void)
+{
+    enter(TRK_CURVE_DASH);
+    observe(0, 147, 185); // 15:00:08 约 166 cm、161 度的早亮
+    observe(8, 0, 0);
+    observe(8, 0, 1);
+    assert(mission.state == TRK_CURVE_DASH && mission.curve.phase == CURVE_FOLLOW);
+    enter(TRK_CURVE_DASH);
+    observe(0, 130, 172);
+    observe(8, 0, 0);
+    assert(mission.state == TRK_CURVE_DASH && mission.curve.phase == CURVE_FOLLOW);
+    enter(TRK_CURVE_DASH);
+    observe(0, 159, 201);
+    observe(4, 0, 0); // 178 度时单中灯证据不足
+    assert(mission.state == TRK_CURVE_DASH && mission.curve.phase == CURVE_FOLLOW);
+    observe(4, 0, 1);
+    assert(mission.curve.phase == CURVE_EXIT && !MOTION_IsActive());
+
+    enter(TRK_CURVE_DASH);
+    observe(0, 150, 188);
+    observe(0, 0, 0);
+    assert(mission.curve.phase == CURVE_NORMAL);
+    observe(8, 4, 8);
+    assert(MOTION_GetResult() == MOTION_LINE && mission.curve.phase == CURVE_EXIT);
+    assert(mission.state == TRK_CURVE_DASH && target_left > target_right);
+    enter(TRK_CURVE_DASH);
+    observe(0, 150, 188);
+    observe(0, 0, 0);
+    observe(8, 0, 5); // 外轮孤转时不能绕过底层编码器校验
+    assert(mission.state == TRK_FAULT && !MOTION_IsActive());
+    puts("PASS V2.5.2: travel, angle and sensor gates, validated capture before exit");
+}
+
+static void begin_exit_test(void)
+{
+    enter(TRK_CURVE_DASH);
+    observe(0, 159, 201);
+    observe(8, 0, 0);
+    assert(mission.state == TRK_CURVE_DASH && mission.curve.phase == CURVE_EXIT);
+    assert(target_left > target_right && !MOTION_IsActive());
+}
+
+static void curve_exit_feedback(void)
+{
+    begin_exit_test();
+    const float initial = target_left - target_right;
+    const uint32_t started = mission.curve.search_ms;
+    observe(0, 0, 1); // 紧弧余转
+    observe(0, 2, 1);
+    assert(fabsf(target_left - target_right - initial) < 0.01f);
+    observe(0, 3, 1);
+    assert(target_left > target_right && target_left - target_right < initial);
+    observe(0, 3, 1); // 回到约 161 度
+    assert_speed(actual, CURVE_EXIT_ALIGN_PPS);
+    observe(12, 1, 1);
+    assert_speed(actual, CURVE_EXIT_ALIGN_PPS);
+    assert(mission.curve.search_ms == started && mission.sign_history == 0);
+    observe(6, 0, 0);
+    for (unsigned i = 0; i < 40; ++i) {
+        observe(0, i % 2, i % 2);
+        assert_speed(actual, CURVE_EXIT_ALIGN_PPS);
+        assert(mission.curve.phase == CURVE_EXIT && !MOTION_IsActive());
+        assert_off();
+    }
+    observe(14, 0, 0);
+    assert(mission.state == TRK_CURVE_DASH && mission.sign_history == 1);
+    observe(6, 0, 0);
+    observe(15, 0, 0);
+    assert(mission.state == TRK_RIGHT_SETTLE && actual.drive == MISSION_BRAKE);
+    assert_off();
+
+    begin_exit_test();
+    observe(1, 1, 1);
+    assert(target_left < target_right);
+    assert_speed(observe(0, 0, 0), CURVE_EXIT_ALIGN_PPS);
+    observe(14, 0, 0);
+    next_periods = 2;
+    observe(14, 0, 0);
+    assert(mission.sign_history == 1 && mission.curve.phase == CURVE_EXIT);
+    observe(14, 0, 0);
+    assert(mission.state == TRK_RIGHT_SETTLE);
+
+    begin_exit_test();
+    next_periods = 2;
+    assert_speed(observe(0, 1, 1), CURVE_EXIT_ALIGN_PPS);
+    assert(mission.curve.phase == CURVE_EXIT);
+    puts("PASS V2.5.2: taper through white, no arc restart, real sign debounce and missed ticks");
+}
+
+static void curve_exit_limits(void)
+{
+    begin_exit_test();
+    observe(0, 1, 1);
+    ms = mission.curve.search_ms + CURVE_EXIT_TRIM_MS - SPEED_SAMPLE_PERIOD_MS;
+    assert_speed(observe(0, 0, 0), CURVE_EXIT_ALIGN_PPS);
+    ms = mission.glide_start_ms + CURVE_INNER_SEARCH_MS - SPEED_SAMPLE_PERIOD_MS;
+    assert(observe(0, 0, 0).drive == MISSION_BRAKE);
+    begin_exit_test();
+    observe(0, 0, 0);
+    assert(observe(0, 22, 22).drive == MISSION_BRAKE);
+    begin_exit_test();
+    observe(6, 10, 10);
+    observe(12, 10, 10);
+    observe(6, 19, 19);
+    assert(observe(8, 1, 1).drive == MISSION_BRAKE);
+    begin_exit_test();
+    ms = mission.curve.search_ms + CURVE_EXIT_MAX_MS - SPEED_SAMPLE_PERIOD_MS;
+    assert(observe(8, 1, 1).drive == MISSION_BRAKE);
+    begin_exit_test();
+    assert(observe(0, 6, 0).drive == MISSION_BRAKE);
+    assert_off();
+
+    ms = UINT32_MAX - 50U;
+    sample.left_count = UINT32_MAX - 160U;
+    sample.right_count = UINT32_MAX - 202U;
+    begin_exit_test();
+    observe(0, 3, 2);
+    assert(mission.curve.phase == CURVE_EXIT && target_left > target_right);
+    observe(14, 1, 1);
+    observe(15, 1, 1);
+    assert(mission.state == TRK_RIGHT_SETTLE);
+    puts("PASS V2.5.2: white and total caps, dead wheel, clock and counter rollover");
+}
+
 int main(void)
 {
 
+    assert(S_CURVE_MIN_CM == 160.0f && ISLAND2_MIN_CM == 185.0f && FINISH_MIN_CM == 95.0f);
+    assert(CURVE_SPEED_SCALE == 0.93f && CURVE_EXIT_PPS == 25.5f && ISLAND_MID_ALIGN_CM == 0.0f);
     LED_Init();
     PID_Init();
     SYS_Init();
@@ -2196,11 +2980,13 @@ int main(void)
     puts("PASS four complete laps: wide/narrow, both task codes and ring orders");
     finish_cross_boundaries();
     short_outer_white_gaps();
+    start_dash_side_pull();
     sharp_s_recovery();
     launch_and_glide();
     recognition_speed_outer_sensor();
     bluetooth_pivot_speed();
     early_arc_capture_encoder_paths();
+    sign_windows();
     curve_boundaries();
     narrow_task();
     task_interbar_recovery();
@@ -2212,6 +2998,8 @@ int main(void)
     task_mask_ratios();
     task_noise_and_width();
     task_windows();
+    task_fast_gap();
+    task_approach_gap();
     task_fallbacks();
     task_third_column();
     missed_corner();
@@ -2220,17 +3008,42 @@ int main(void)
     island_entry_sync_and_recovery();
     island2_entry_gaps();
     ring_capture_boundary();
+    sweep_checks();
+    exit_243();
+    exit_sweep_regression();
+    stable_241();
+    enter(TRK_CURVE_DASH);
+    observe(0, 90, 128);
+    observe(4, 1, 1);
+    observe(4, 3, 3);
+    assert(target_left == 23 && target_right == 19);
+    assert_speed(observe(6, 1, 1), 21);
+    assert_speed(observe(2, 1, 1), 21);
+    observe(7, 1, 1);
+    observe(14, 1, 1);
+    assert(mission.state == TRK_RIGHT_SETTLE);
+    puts("PASS V2.4.2 exit centering and sign stop");
     ring_faults();
     late_resume();
     late_stops();
     stage_cruise_limits();
     skewed_left_sign();
     test_marker_guard();
+    test_marker_white_until_corner();
     test_marker_single_sensor();
     sign_clear_outer_recovery();
     test_settle();
     test_resume();
     test_stop();
+    curve_inside_recovery();
+    align_after_arc();
+    align_stopped_run();
+    align_sweep_limits();
+    align_repeated_gaps();
+    curve_inward_momentum();
+    curve_exit_gate();
+    curve_exit_feedback();
+    curve_exit_limits();
     puts("PASS full lap: PID brake writes, corner fallback, both task codes, bars, resume and ISR stops");
     return 0;
 }

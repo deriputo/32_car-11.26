@@ -1,4 +1,5 @@
 #include "bt_app.h"
+#include "mission_app.h"
 #include "motor_app.h"
 #include "tim_app.h"
 #include "usart.h"
@@ -644,6 +645,13 @@ void BT_ReportControl(const BtControlSample *sample)
     put_fixed(&frame, sample->turn, 10U);
     put_text(&frame, ",0x");
     put_hex(&frame, mask);
+    const MissionDiag d = MISSION_Diagnostics();
+    put(&frame, ','); put_uint(&frame, d.stage);
+    put(&frame, ','); put_uint(&frame, d.angle_deg);
+    put(&frame, ','); put_uint(&frame, d.capture_ticks);
+    put(&frame, ','); put_uint(&frame, d.stop_reason);
+    put(&frame, ','); put_uint(&frame, d.capture_kind);
+    put(&frame, ','); put_uint(&frame, d.recovering);
     if (!send_frame(&frame, true)) {
         ++bt_tx_stats.dropped_tel;
     }

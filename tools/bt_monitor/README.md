@@ -76,7 +76,7 @@ python -m venv .venv
 1、3、4、5、9、15、21、27、32 或 37。把车摆在相应的入口实线上，转向单测时要给预设的
 识标最小距离留出余量。发送 `MODE,AUTO1` 起步，使用一次后恢复默认入口。
 从任务码之后的任一入口续考时保留已有任务码，也可在待命时用 `TEST,TASK,1` 或 `TEST,TASK,2` 预设。
-`App/mission_app.h` 的距离和角度为实车标定初值。
+`App/car_config.h` 的距离和角度为实车标定初值。
 
 ## 固件自检
 
@@ -87,7 +87,7 @@ python -m venv .venv
 
 ### Keil / MDK 文件
 
-在 App 分组手动添加 <code>App/bt_app.c</code>、<code>App/led_app.c</code> 和 <code>App/sys_app.c</code> 对应缺失的源文件。头文件通过现有 App include 路径引用。若工程仍是 DMA 配置前的版本，还需把本次 CubeMX 生成的 <code>Core/Src/dma.c</code> 加到 Application/User/Core，并确认 HAL 分组已包含 <code>Drivers/STM32F1xx_HAL_Driver/Src/stm32f1xx_hal_dma.c</code>。CMake 已包含这些源文件。
+在 App 分组手动添加 <code>App/bt_app.c</code>、<code>App/led_app.c</code> 和 <code>App/sys_app.c</code> 对应缺失的源文件。V2.5 的任务模块包括 mission_app.c、recovery_app.c、task_code_app.c、curve_app.c、corner_app.c 和 island_app.c，构建时都需要加入。头文件通过现有 App include 路径引用。若工程仍是 DMA 配置前的版本，还需把本次 CubeMX 生成的 <code>Core/Src/dma.c</code> 加到 Application/User/Core，并确认 HAL 分组已包含 <code>Drivers/STM32F1xx_HAL_Driver/Src/stm32f1xx_hal_dma.c</code>。CMake 已包含这些源文件。
 
 ## ASCII 协议
 
@@ -133,7 +133,5 @@ python -m venv .venv
 在工程根目录的 PowerShell 运行以下命令。使用本机 GCC，将可执行文件写入已有的工作目录。测试按 20 ms 输入模拟采样，调用固件的 PID、任务、运动、蓝牙和灯光代码，记录电机写入与灯光电平。
 
 ```powershell
-$testExe = Join-Path $env:TEMP "car_full_lap.exe"
-gcc -std=c11 -Wall -Wextra -Werror -Itests/full_lap -IApp -IComponent/pid -IComponent/encoder -include tests/full_lap/fixture_app.h tests/full_lap/full_lap.c App/bt_app.c App/sys_app.c App/pid_app.c App/motion_app.c App/led_app.c Component/pid/pid.c -lm -o $testExe
-if ($LASTEXITCODE -eq 0) { & $testExe }
+./tests/full_lap/run.ps1 -TraceLap
 ```

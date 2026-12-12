@@ -4,7 +4,7 @@ import re
 
 TEL_FIELDS = (
     "ms", "target_l", "speed_l", "target_r", "speed_r", "pwm_l", "pwm_r",
-    "sensors", "line_err", "turn", "err_mask",
+    "sensors", "line_err", "turn", "err_mask", "stage", "angle_deg", "capture_ticks", "stop_reason", "capture_kind", "recovering",
 )
 ERROR_LABELS = {
     1: "丢线全白", 2: "全黑／十字路口", 3: "左轮堵转／无脉冲",
@@ -28,6 +28,14 @@ class Telemetry:
     turn: float
     err_mask: int
 
+    stage: int | None = None
+    angle_deg: int | None = None
+    capture_ticks: int | None = None
+    stop_reason: int | None = None
+
+    capture_kind: int | None = None
+    recovering: int | None = None
+
     def csv_row(self):
         # 保留协议精度及传感器前导零。
         return (
@@ -35,6 +43,7 @@ class Telemetry:
             f"{self.target_r:.1f}", f"{self.speed_r:.1f}", f"{self.pwm_l:.1f}",
             f"{self.pwm_r:.1f}", self.sensors, f"{self.line_err:.2f}",
             f"{self.turn:.1f}", f"0x{self.err_mask:02X}",
+            self.stage, self.angle_deg, self.capture_ticks, self.stop_reason, self.capture_kind, self.recovering,
         )
 
 
@@ -84,7 +93,7 @@ def parse_frame(frame):
         raise ChecksumError("XOR mismatch")
 
     kind, *fields = body.split(b",")
-    if kind == b"TEL" and len(fields) == len(TEL_FIELDS):
+    if kind == b"TEL" and len(fields) in (11, 15, len(TEL_FIELDS)):
         if not re.fullmatch(rb"[01]{4}", fields[7]):
             raise ValueError("invalid sensors")
         if not re.fullmatch(rb"0x[0-9A-F]{2}", fields[10]):
@@ -92,7 +101,7 @@ def parse_frame(frame):
         return Telemetry(
             _uint(fields[0]), *(_fixed(value, 1) for value in fields[1:7]),
             fields[7].decode("ascii"), _fixed(fields[8], 2),
-            _fixed(fields[9], 1), int(fields[10], 16),
+            _fixed(fields[9], 1), int(fields[10], 16), *map(_uint, fields[11:]),
         )
     if kind == b"ERR" and len(fields) == 4:
         ms, code, state, detail = map(_uint, fields)

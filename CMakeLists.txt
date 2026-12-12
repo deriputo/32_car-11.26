@@ -49,6 +49,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/sys_app.c
     App/motion_app.c
     App/mission_app.c
+    App/recovery_app.c
+    App/task_code_app.c
+    App/curve_app.c
+    App/corner_app.c
+    App/island_app.c
     App/motor_app.c
     App/pid_app.c
     App/tim_app.c
