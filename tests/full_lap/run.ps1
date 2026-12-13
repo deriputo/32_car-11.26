@@ -1,5 +1,5 @@
 param(
-    [string]$OutputDir = 'E:/Codex/32_car 11.26/work/v2.6E',
+    [string]$OutputDir = 'E:/Codex/32_car 11.26/work/v2.6G',
     [switch]$TraceLap
 )
 $ErrorActionPreference = 'Stop'
@@ -17,8 +17,8 @@ try {
         'tests/full_lap/fixture_app.h', '-Wl,--wrap=MISSION_UpdateAuto1')
     if ($TraceLap) { $flags += '-DTRACE_LAP' }
     foreach ($pol in 'SET','RESET') {
-        $exe = Join-Path $dir "lap26e-$pol.exe"
-        $log = Join-Path $dir "lap26e-$pol.log"
+        $exe = Join-Path $dir "lap26g-$pol.exe"
+        $log = Join-Path $dir "lap26g-$pol.log"
         & gcc @flags "-DTURN_LED_ACTIVE_LEVEL=GPIO_PIN_$pol" @sources -lm -o $exe
         if ($LASTEXITCODE) { throw "Host build failed for $pol" }
         & $exe | Set-Content -Encoding ascii -LiteralPath $log

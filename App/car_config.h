@@ -159,8 +159,11 @@
 #define LINK_SECOND_BEGIN_CM  135.0f
 #define LINK_SECOND_END_CM    170.0f
 #define LINK_STABLE_TICKS       4U
-#define LINK_RAMP_TICKS         3U
-#define LINK_BOOST_PPS          3.0f
+#define LINK_BOOST_PPS          5.0f
+#define FINISH_BOOST_PPS        3.0f
+#define TASK_BOOST_BEGIN_CM     6.0f
+#define TASK_BOOST_END_CM      29.0f
+#define TASK_REAR_MIN_CM       44.5f
 #define LINK_TAPER_CM           4.0f
 
 #define ISLAND2_MIN_CM           185.0f
@@ -209,7 +212,11 @@
 #define ISLAND_ALIGN_INNER_PPS     12.0f
 #define ISLAND_ALIGN_MAX_CM       28.0f
 #define ISLAND_ALIGN_MAX_MS       2500U
-#define FINISH_MIN_CM             95.0f
+#define FINISH_MIN_CM             95.0f  // reduce speed and bridge nuisance bars
+#define FINISH_DETECT_CM         109.0f
+#define TASK_EDGE_CONFIRM_CM       6.0f
+#define TASK_EDGE_CONFIRM_MS     300U
+#define TASK_NOMINAL_GAP_CM       17.0f
 #define ZEBRA_ENTRY_TICKS            2U
 #define FINISH_CROSS_CM           18.0f
 #define FINISH_CROSS_PPS          36.0f

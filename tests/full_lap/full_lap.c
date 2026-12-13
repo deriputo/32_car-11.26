@@ -69,6 +69,7 @@ bool timer_take_speed_sample(SpeedSample *out)
     sample_pending = false;
     return true;
 }
+static char task_source;
 static unsigned done_frames, final_stage_frames, task_frames;
 static void drain(void)
 {
@@ -77,7 +78,10 @@ static void drain(void)
         if (length >= sizeof done - 1 && !memcmp(outgoing, done, sizeof done - 1)) ++done_frames;
         if (length >= sizeof stage - 1 && !memcmp(outgoing, stage, sizeof stage - 1)) ++final_stage_frames;
         const char task[] = "$ACK,TASK,";
-        if (length >= sizeof task - 1 && !memcmp(outgoing, task, sizeof task - 1)) ++task_frames;
+        if (length >= sizeof task - 1 && !memcmp(outgoing, task, sizeof task - 1)) {
+            ++task_frames;
+            task_source = length > sizeof task + 1 ? outgoing[sizeof task + 1] : 0;
+        }
         outgoing = NULL;
         dma.state = HAL_DMA_STATE_READY;
         HAL_UART_TxCpltCallback(&huart1);
@@ -1289,7 +1293,7 @@ static void run_course(unsigned code, bool narrow)
         assert(mission.state == plan->next);
         assert(actual.drive == MISSION_TRACK && actual.cruise_pps == SIGN_CRUISE_PPS);
     }
-    const uint32_t finish_gate = (uint32_t)ceilf(FINISH_MIN_CM * WHEEL_PULSES_PER_CM);
+    const uint32_t finish_gate = (uint32_t)ceilf(FINISH_DETECT_CM * WHEEL_PULSES_PER_CM);
     for (uint32_t i = 0; i < finish_gate; ++i)
         observe(narrow ? (i % 8U == 0U ? 2 : 0) : 6, 1, 1);
     const uint8_t bend_masks[] = {0x0EU, 0x07U};
@@ -1334,13 +1338,18 @@ static void full_course_narrow(unsigned code)
 
 static void finish_cross_boundaries(void)
 {
-    const uint32_t gate = (uint32_t)ceilf(FINISH_MIN_CM * WHEEL_PULSES_PER_CM);
+    const uint32_t gate = (uint32_t)ceilf(FINISH_DETECT_CM * WHEEL_PULSES_PER_CM);
     const uint32_t crossing = (uint32_t)ceilf(18.0f * WHEEL_PULSES_PER_CM);
     enter(TRK_FIND_FINISH);
-    assert(observe(0x06U, gate - 1U, gate - 1U).cruise_pps == 0.0f);
+    assert(observe(6, 94, 94).cruise_pps == 0.0f);
+    assert(observe(6, 1, 1).cruise_pps == SIGN_CRUISE_PPS);
+    assert_speed(observe(15, 6, 6), SIGN_CRUISE_PPS);
+    assert_speed(observe(15, 0, 0), SIGN_CRUISE_PPS);
+    assert(mission.state == TRK_FIND_FINISH);
+    observe(6, gate - 102U, gate - 102U);
     for (unsigned tick = 0; tick < ZEBRA_ENTRY_TICKS; ++tick) {
         const MissionOutput out = observe(0x0FU, 0, 0);
-        assert(out.drive == MISSION_TRACK && out.cruise_pps == 0.0f);
+        assert_speed(out, SIGN_CRUISE_PPS);
         assert(mission.state == TRK_FIND_FINISH && !MOTION_IsActive());
     }
     assert(observe(0x06U, 1, 1).cruise_pps == SIGN_CRUISE_PPS);
@@ -1352,7 +1361,7 @@ static void finish_cross_boundaries(void)
     assert(mission.state == TRK_CROSS_FINISH && MOTION_IsActive());
     assert(observe(0x06U, 1, 1).drive == MISSION_BRAKE);
     assert(mission.state == TRK_FINISH_SETTLE && !MOTION_IsActive());
-    puts("PASS finish: detection gate at 95 cm, brake after 18 cm crossing");
+    puts("PASS finish: guard at 95 cm and detection at 109 cm, brake after 18 cm crossing");
 }
 
 static void missed_corner(void)
@@ -1616,7 +1625,7 @@ static void late_stops(void)
         assert_stop(stop);
         for (MissionState phase = TRK_CROSS_FINISH; phase <= TRK_FINISH_FLASH; ++phase) {
             enter(TRK_FIND_FINISH);
-            const uint32_t gate = (uint32_t)ceilf(FINISH_MIN_CM * WHEEL_PULSES_PER_CM);
+            const uint32_t gate = (uint32_t)ceilf(FINISH_DETECT_CM * WHEEL_PULSES_PER_CM);
             observe(6, gate, gate);
             observe(15, 1, 1);
             observe(15, 1, 1);
@@ -2959,42 +2968,43 @@ static void link_boost_test(void)
 {
     const unsigned bounds[][2] = {{55,95},{135,170},{65,85}};
     for (unsigned j = 0; j < 3; ++j) {
+        const unsigned peak = j == 2 ? 3 : 5;
         const unsigned start = bounds[j][0], end = bounds[j][1];
         enter(j == 2 ? TRK_FIND_FINISH : TRK_ISLAND2_FIND);
         observe(6, start-1, start-1);
-        for (int i=0; i<6; ++i) assert(observe(6,0,0).boost_pps == 0);
-        for (unsigned i=1; i<=6; ++i) {
+        for (int i=0; i<8; ++i) assert(observe(6,0,0).boost_pps == 0);
+        for (unsigned i=1; i<=3+peak; ++i) {
             observe(6, i==1, i==1);
             const float expected = i<=3 ? 35 : 35+i-3;
             assert(target_left == expected && target_right == expected);
         }
         observe(4,1,1);
-        assert(target_left + target_right == 66 && target_left > target_right);
+        assert(target_left + target_right == 60 + 2.0f*peak && target_left > target_right);
         const float l = target_left, r = target_right;
         observe(0,0,0);
-        assert(target_left == l-3 && target_right == r-3);
+        assert(target_left == l-peak && target_right == r-peak);
         observe(0,0,0);
-        assert(target_left == l-3 && target_right == r-3);
-        for (unsigned i=0; i<6; ++i) observe(6,0,0);
-        assert(target_left == 38 && target_right == 38);
+        assert(target_left == l-peak && target_right == r-peak);
+        for (unsigned i=0; i<8; ++i) observe(6,0,0);
+        assert(target_left == 35.0f+peak && target_right == 35.0f+peak);
         next_periods = 2;
         assert(observe(6,0,0).boost_pps == 0 && target_left == 35);
-        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        for (unsigned i=0; i<8; ++i) observe(6,0,0);
         assert(observe(8,0,0).boost_pps == 0);
-        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        for (unsigned i=0; i<8; ++i) observe(6,0,0);
         assert(observe(15,0,0).boost_pps == 0 && target_left == 35);
-        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        for (unsigned i=0; i<8; ++i) observe(6,0,0);
         observe(6,end-start-5,end-start-5);
-        assert(target_left == 38);
+        assert(target_left == 35.0f+peak);
         for (int i=3; i>=0; --i) {
             observe(6,1,1);
-            assert(target_left == 35 + 0.75f*i && target_right == target_left);
+            assert(target_left == 35 + 0.25f*peak*i && target_right == target_left);
         }
     }
     enter(TRK_FIND_FINISH);
     observe(6,90,90);
     for (int i=0; i<8; ++i) assert(observe(6,0,0).boost_pps == 0 && target_left == 35);
-    puts("PASS V2.6A link windows, ramp, steering, white hold, edge, bar, missed tick and finish isolation");
+    puts("PASS V2.6F link windows, ramp, steering, white hold, edge, bar, missed tick and finish isolation");
 }
 
 static void island_return_test(void)
@@ -3169,6 +3179,53 @@ int main(void)
     link_boost_test();
     island_return_test();
     entry_regression();
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        enter(TRK_TASK_CODE);
+        for (unsigned i=0; i<6; ++i) observe(6,8,8);
+        observe(0,0,0);
+        observe(mode == 1 ? 1 : 8,23,23);
+        assert(mission.task.edge_pending && !mission.task.anchored);
+        if (mode == 2) ms += 301;
+        if (mode == 3) observe(8,7,7);
+        if (mode == 4) next_periods = 2;
+        if (mode == 5) observe(1,1,1);
+        if (mode == 0) {
+            for (unsigned i=0; i<4; ++i) observe(0,0,0);
+            assert(mission.recovering);
+        }
+        observe(4,1,1);
+        assert(!mission.task.edge_pending && mission.task.anchored == (mode < 2));
+        if (mode >= 2) continue;
+        for (unsigned i=0; i<15; ++i) assert(observe(6,1,1).boost_pps == 0);
+        observe(15,15,15);
+        observe(15,1,1);
+        observe(6,1,1);
+        observe(6,1,1);
+        observe(6,13,13);
+        assert(saved_task_code == 2 && task_source == 'E');
+    }
+    puts("PASS V2.6G both edges, recovery, distance, timeout, missed tick and opposite edge");
+    for (unsigned half = 88; half <= 90; ++half) {
+        enter(TRK_TASK_CODE);
+        for (unsigned i=0; i<6; ++i) observe(6,8,8);
+        observe(0,0,0);
+        observe(6,17,17);
+        for (unsigned i=0; i<8; ++i) observe(6,1,1);
+        assert(target_left == 25);
+        for (unsigned i=0; i<8; ++i) observe(6,1,1);
+        assert(target_left == 30 && target_right == 30);
+        observe(0,1,1);
+        assert(target_left == 25 && target_right == 25);
+        for (unsigned i=0; i<12; ++i) observe(6,1,1);
+        assert(target_left == 25 && target_right == 25);
+        observe(15,15,half-73);
+        observe(15,1,1);
+        observe(6,1,1);
+        observe(6,1,1);
+        observe(6,13,13);
+        assert(saved_task_code == 1 && task_source == (half == 88 ? 'M' : 'P'));
+    }
+    puts("PASS V2.6F task boost, withdrawal and 44/44.5/45 cm ACK boundaries");
     for (unsigned pos = 40; pos <= 48; pos += 8) {
         enter(TRK_TASK_CODE);
         for (unsigned i = 0; i < 6; ++i) observe(6, 10, 10);

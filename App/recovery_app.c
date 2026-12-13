@@ -136,6 +136,8 @@ MissionOutput step_recovery(const MissionSample *sample)
         mission.corner.gate = RIGHT_RELOCK;
         mission.corner.right_center = 0;
     }
+    if (mission.state == TRK_TASK_CODE)
+        confirm_task_edge(sample, distance_from(sample, mission.mark_l, mission.mark_r));
     mission.task.measuring_gap = false;
     mission.recovering = false;
     mission.line.white_ticks = 0U;

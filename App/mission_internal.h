@@ -16,7 +16,9 @@ typedef struct {
     uint8_t center_ticks;
     bool crossing_gap, anchored;
     float anchor_cm, positions[2], gap_start_cm, gap_cm;
-    bool measuring_gap;
+    bool measuring_gap, edge_pending, edge_confirmed;
+    uint8_t pending_mask;
+    uint32_t pending_ms;
     float edge_cm, col1_search_cm;
 } TaskReader;
 
@@ -158,6 +160,7 @@ MissionOutput step_recovery(const MissionSample *sample);
 MissionOutput track_or_recover(const MissionSample *sample);
 
 // task_code_app.c
+void confirm_task_edge(const MissionSample *sample, float cm);
 MissionOutput read_task(const MissionSample *sample);
 
 // curve_app.c

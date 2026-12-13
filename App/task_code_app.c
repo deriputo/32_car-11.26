@@ -8,18 +8,23 @@ static void report_task_code(uint8_t code, char source)
     TaskReader *t = &mission.task;
     // A late reacquisition shortens both distances. Limit correction to the
     // observed sweep and keep the middle row outside the position gates.
-    const float extra = t->gap_cm <= 20 ? 0 : t->gap_cm >= 27 ? 7 : t->gap_cm - 20;
-    const float a = t->positions[0] + extra, b = t->positions[1] + extra;
+    // On an oblique return the outer sensor can arrive late. Reference the
+    // start of the white gap using the measured 17 cm nominal span.
+    const float extra = t->edge_confirmed ? t->gap_cm - TASK_NOMINAL_GAP_CM :
+        t->gap_cm <= 20 ? 0 : t->gap_cm >= 27 ? 7 : t->gap_cm - 20;
+    const float a = t->positions[0] ? t->positions[0] + extra : 0;
+    const float b = t->positions[1] ? t->positions[1] + extra : 0;
     const bool front = a >= 35 && a <= 43;
-    const bool rear = (a >= 46 && a <= 52) || (b >= 46 && b <= 52);
+    const bool rear = (a >= TASK_REAR_MIN_CM && a <= 52) || (b >= TASK_REAR_MIN_CM && b <= 52);
     if (front && rear) {
         source = 'C';
         code = TASK_FALLBACK_CODE;
     } else if (front || rear) {
-        source = 'P';
+        source = t->edge_confirmed ? 'E' : 'P';
         code = front ? 2 : 1;
     }
-    if (source == 'D' && a > 43 && a < 46) source = 'M';
+    if (source == 'D' && a > 43 && a < TASK_REAR_MIN_CM) source = 'M';
+    if (source == 'D' && !t->anchored) source = 'L';
     saved_task_code = code;
     BT_TaskCode(code, source, (unsigned)(t->positions[0] * 10),
                 (unsigned)(t->positions[1] * 10), (unsigned)(t->gap_cm * 10));
@@ -50,6 +55,20 @@ static MissionOutput cross_task_gap(const MissionSample *sample)
     return equal_speed(TASK_CRUISE_PPS);
 }
 
+void confirm_task_edge(const MissionSample *sample, float cm)
+{
+    TaskReader *t = &mission.task;
+    if (!t->edge_pending) return;
+    if (sample->periods != 1 || cm - t->anchor_cm > TASK_EDGE_CONFIRM_CM ||
+        HAL_GetTick() - t->pending_ms > TASK_EDGE_CONFIRM_MS ||
+        (sample->mask && sample->mask != t->pending_mask && !is_plain_center(sample->mask))) {
+        t->edge_pending = false;
+    } else if (is_plain_center(sample->mask)) {
+        t->edge_pending = false;
+        t->anchored = t->edge_confirmed = true;
+    }
+}
+
 MissionOutput read_task(const MissionSample *sample)
 {
     TaskReader *task = &mission.task;
@@ -59,7 +78,8 @@ MissionOutput read_task(const MissionSample *sample)
     const float search_cm = distance_from(sample, mission.mark_l, mission.mark_r);
     // Measure uninterrupted white independently of the speed/probe strategy.
     if (sample->periods != 1U) task->measuring_gap = false;
-    if (!mask && !task->completed && !task->on_bar && !task->anchored) {
+    confirm_task_edge(sample, search_cm);
+    if (!mask && !task->edge_pending && !task->completed && !task->on_bar && !task->anchored) {
         if (!task->measuring_gap && search_cm < TASK_GAP_FALLBACK_MIN_CM && was_centered()) {
             task->measuring_gap = true;
             task->gap_start_cm = search_cm;
@@ -67,8 +87,12 @@ MissionOutput read_task(const MissionSample *sample)
     } else if (task->measuring_gap) {
         const float gap = search_cm - task->gap_start_cm;
         task->measuring_gap = false;
-        if (is_plain_center(mask) && gap >= 12 && gap <= 28) {
-            task->anchored = true;
+        const bool edge = mask == 1U || mask == 8U;
+        if ((is_plain_center(mask) || edge) && gap >= 12 && gap <= 28) {
+            task->anchored = !edge;
+            task->edge_pending = edge;
+            task->pending_mask = mask;
+            task->pending_ms = HAL_GetTick();
             task->anchor_cm = search_cm;
             task->gap_cm = gap;
         }
@@ -165,7 +189,7 @@ MissionOutput read_task(const MissionSample *sample)
     const bool between_bars = tracking && task->completed == 1U && mask == 0U &&
         (is_bar_mask(mission.line.last_mask) || mission.line.last_mask == 0x06U);
     // Apply the search gate only on entry; a crossing can extend past 100 cm.
-    if (searching && mask == 0U && !mission.gliding && search_cm < TASK_GAP_FALLBACK_MIN_CM &&
+    if (searching && !task->anchored && mask == 0U && !mission.gliding && search_cm < TASK_GAP_FALLBACK_MIN_CM &&
         task->center_ticks >= TASK_GAP_CENTER_TICKS)
         task->crossing_gap = true;
     if (searching && mask == 0x06U) {

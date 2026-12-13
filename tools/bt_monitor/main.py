@@ -286,7 +286,7 @@ class Monitor(Qt.QMainWindow):
             parts = command.split(",")
             if len(parts) == 3 and len(parts[2]) in (7, 10) and parts[2][1:].isdigit():
                 code, detail = parts[1:]
-                label = {"P":"位置判断", "S":"横带推断", "C":"⚠ 位置冲突，使用默认码", "D":"⚠ 信息不足，使用默认码", "M":"⚠ 补偿后横带落在 43–46 cm 模糊区，使用默认码"}.get(detail[0], "未知")
+                label = {"P":"直接定位", "E":"外灯回正后定位", "L":"⚠ 定位失败，使用默认码", "S":"横带推断", "C":"⚠ 位置冲突，使用默认码", "D":"⚠ 信息不足，使用默认码", "M":"⚠ 补偿后横带落在 43–44.5 cm 模糊区，使用默认码"}.get(detail[0], "未知")
                 pos = [f"{int(v)/10:g} cm" if int(v) else "未记录" for v in (detail[1:4], detail[4:7])]
                 gap = f" · 断线 {int(detail[7:])/10:g} cm" if len(detail) == 10 and int(detail[7:]) else ""
                 order = "左→右 / 右→左" if code == "1" else "右→左 / 左→右"

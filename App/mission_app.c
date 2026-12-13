@@ -208,7 +208,7 @@ static MissionOutput update_stage(const MissionSample *sample, float cm)
     case TRK_ISLAND2_ALIGN: case TRK_ISLAND2_SECOND:
         return follow_island(&islands[1], sample, cm);
     case TRK_FIND_FINISH: {
-        const bool stripe = cm >= FINISH_MIN_CM && sample->mask == 0x0FU;
+        const bool stripe = cm >= FINISH_DETECT_CM && sample->mask == 0x0FU;
         if (turn_confirmed(stripe, ZEBRA_ENTRY_TICKS))
             return start_distance(sample, TRK_CROSS_FINISH, FINISH_CROSS_CM, FINISH_CROSS_PPS);
         if (cm >= FINISH_MIN_CM && (sample->mask & 9U) == 9U) {
@@ -239,11 +239,19 @@ static MissionOutput update_stage(const MissionSample *sample, float cm)
     }
 }
 
-// 只在连接段和终点前的稳定区间增加共模速度，不改变转向差速。
+// 只在任务码前、连接段和终点前的稳定区间增加共模速度，不改变转向差速。
 static float link_boost(const MissionSample *sample, float cm)
 {
     float end = 0.0f;
-    if (mission.state == TRK_FIND_FINISH) {
+    float peak = LINK_BOOST_PPS;
+    if (mission.state == TRK_TASK_CODE) {
+        const TaskReader *t = &mission.task;
+        cm -= t->anchor_cm;
+        if (t->anchored && !t->edge_confirmed && t->gap_cm <= TASK_GAP_STRAIGHT_CM && !t->completed &&
+            !t->on_bar && !t->streak && cm >= TASK_BOOST_BEGIN_CM && cm < TASK_BOOST_END_CM)
+            end = TASK_BOOST_END_CM;
+    } else if (mission.state == TRK_FIND_FINISH) {
+        peak = FINISH_BOOST_PPS;
         if (cm >= 65 && cm < 85) end = 85;
     } else if (cm >= LINK_FIRST_BEGIN_CM && cm < LINK_FIRST_END_CM) end = LINK_FIRST_END_CM;
     else if (cm >= LINK_SECOND_BEGIN_CM && cm < LINK_SECOND_END_CM) end = LINK_SECOND_END_CM;
@@ -251,11 +259,11 @@ static float link_boost(const MissionSample *sample, float cm)
         mission.link_ticks = 0;
         return 0.0f;
     }
-    const unsigned full = LINK_STABLE_TICKS + LINK_RAMP_TICKS - 1U;
+    const unsigned full = LINK_STABLE_TICKS + (unsigned)peak - 1U;
     if (mission.link_ticks < full) ++mission.link_ticks;
     if (mission.link_ticks < LINK_STABLE_TICKS) return 0.0f;
-    const float ramp = (float)(mission.link_ticks - LINK_STABLE_TICKS + 1U) / LINK_RAMP_TICKS;
-    return LINK_BOOST_PPS * fminf(ramp, (end - cm) / LINK_TAPER_CM);
+    const float ramp = (float)(mission.link_ticks - LINK_STABLE_TICKS + 1U);
+    return fminf(ramp, peak * (end - cm) / LINK_TAPER_CM);
 }
 
 MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
@@ -311,8 +319,9 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
         if (mission.state == TRK_FIND_FINISH && travel < 16.0f &&
             (sample->mask == 6U || (was_pair && is_plain_center(sample->mask))))
             out.limit_turn = true;
-        if ((mission.state == TRK_ISLAND2_FIND || mission.state == TRK_FIND_FINISH) && !out.reset_steering && !mission.damping &&
-            !mission.recovering && !mission.gliding && out.cruise_pps == 0.0f)
+        const bool boost_zone = mission.state == TRK_TASK_CODE ||
+            ((mission.state == TRK_ISLAND2_FIND || mission.state == TRK_FIND_FINISH) && out.cruise_pps == 0.0f);
+        if (boost_zone && !out.reset_steering && !mission.damping && !mission.recovering && !mission.gliding)
             out.boost_pps = link_boost(sample, travel);
         else mission.link_ticks = 0;
         if (mission.damping && is_plain_center(sample->mask)) {
