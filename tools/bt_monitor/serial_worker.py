@@ -138,6 +138,13 @@ class SerialWorker(Thread):
                         self._recording_error(error)
                 decoded.append((frame, seconds, reset))
             else:
+                command = getattr(frame, "command", "")
+                if self._record_file and command.startswith("TASK,"):
+                    try:
+                        with Path(self._record_file.name).with_suffix(".task.log").open("a", encoding="utf-8") as log:
+                            print(datetime.now().isoformat(), command, file=log)
+                    except OSError as error:
+                        self._update(record_error=str(error))
                 decoded.append((frame, None, False))
         with self._lock:
             trimmed = max(0, len(decoded) + len(self._events) - self._events.maxlen)

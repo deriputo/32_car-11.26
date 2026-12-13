@@ -76,7 +76,7 @@ typedef struct {
 void BT_Init(void);
 void BT_MotionStatus(const char *status);       // 空地测试原语结束回报：$ACK,MOTION,<DONE/LINE/TIMEOUT/FAULT>
 void BT_Auto1Stage(uint8_t stage);              // 单圈阶段切换回报：$ACK,STG1,<编号>
-void BT_TaskCode(uint8_t code);                 // 锁定任务码回报：$ACK,TASK,<1/2>
+void BT_TaskCode(uint8_t code, char source, unsigned first, unsigned second, unsigned gap);                 // 锁定任务码回报：$ACK,TASK,<1/2>
 void BT_Auto1Status(const char *status);        // 单圈当前实现的终态回报：$ACK,AUTO1,<DONE/FAULT>
 void BT_Auto2Stage(uint8_t stage);              // 第二段阶段切换回报：$ACK,STG2,<编号>
 void BT_Auto2Status(const char *status);        // 第二段终态回报：$ACK,AUTO2,<DONE/FAULT>

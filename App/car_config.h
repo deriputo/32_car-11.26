@@ -13,6 +13,12 @@
 #define LAUNCH_STRAIGHT_CM          2.0f
 #define LAUNCH_SWEEP_R_CM           3.0f
 #define LAUNCH_SWEEP_L_CM           6.0f
+#define START_WHITE_MAX_CM         18.0f
+#define START_ENTRY_END_CM         70.0f
+#define START_ENTRY_DIFF_CM         5.0f
+#define START_ENTRY_PULL_MS       180U
+#define TASK_APPROACH_MIN_CM       35.0f
+#define TASK_APPROACH_MAX_CM       60.0f
 #define LAUNCH_WHITE_MAX_CM        15.0f
 #define LAUNCH_WHITE_MAX_MS        1500U
 #define START_DASH_CRUISE_PPS       25.0f
@@ -147,6 +153,16 @@
 
 /* 双横线、无迹环岛和斑马线。距离均从本路段入口起算。 */
 #define ISLAND1_MIN_CM             0.0f
+// V2.6A：从第一环岛出口起算的有效里程，避开弯道和双横线。
+#define LINK_FIRST_BEGIN_CM    55.0f
+#define LINK_FIRST_END_CM      95.0f
+#define LINK_SECOND_BEGIN_CM  135.0f
+#define LINK_SECOND_END_CM    170.0f
+#define LINK_STABLE_TICKS       4U
+#define LINK_RAMP_TICKS         3U
+#define LINK_BOOST_PPS          3.0f
+#define LINK_TAPER_CM           4.0f
+
 #define ISLAND2_MIN_CM           185.0f
 #define DOUBLE_BAR_BRIDGE_CM        6.0f
 #define DOUBLE_BAR_BRIDGE_MS      240U

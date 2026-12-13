@@ -66,6 +66,7 @@ static void filter_bar(RingContext *ring, const MissionSample *sample)
 // mark 始终保留首圈捕线时的计数。局部起点只供当前回正或搜线阶段使用。
 static void align_phase(AlignPhase phase, const MissionSample *sample)
 {
+    mission.align_centered = phase == ALIGN_RECENTER && sample->periods == 1 && sample->mask == 6U;
     mission.align = phase;
     mission.align_ref_l = sample->left;
     mission.align_ref_r = sample->right;
@@ -93,6 +94,11 @@ static MissionOutput search_exit(const IslandPlan *plan, const MissionSample *sa
     if (ring->bar_guard || !is_plain_center(sample->mask)) ring->streak = 0;
     else if (++ring->streak >= 2) {
         mission.capture_kind = 3;
+        if (mission.state == plan->find + SECOND_RING) {
+            mark(sample);
+            transition(plan->next);
+            return reacquire(sample);
+        }
         return enter_alignment(plan, sample);
     }
     if (ring->streak) return equal_speed(RING_SEARCH_CENTER_PPS);
@@ -148,6 +154,8 @@ static MissionOutput ring_update(const IslandPlan *plan, const MissionSample *sa
     const uint32_t dl = sample->left - mission.mark_l, dr = sample->right - mission.mark_r;
     const float diff = ring->right ? (float)dl - dr : (float)dr - dl;
     mission.angle = fmaxf(0, diff) * 57.2957795f / (WHEEL_TRACK_CM * WHEEL_PULSES_PER_CM);
+    const unsigned prior_ticks = ring->streak;
+    const bool recent_edge = ring->edge_age || ring->late_probe;
     const RingEvent event = observe_ring(ring, sample, mission.angle);
     const bool caught = event != NO_LINE && event != PASSED_EXIT;
     MotionOutput wheels = MOTION_Update(sample->left, sample->right, caught ? sample->mask & 6U : 0);
@@ -158,6 +166,26 @@ static MissionOutput ring_update(const IslandPlan *plan, const MissionSample *sa
         ring->phase = RING_SEARCH;
         ring->since_ms = HAL_GetTick();
         return search_exit(plan, sample);
+    }
+    // The left return on island 1 crosses the exit earlier than island 2.
+    const bool left_return = mission.state == TRK_ISLAND1_SECOND && !ring->right;
+    if ((left_return || mission.state == TRK_ISLAND2_SECOND) && MOTION_IsActive()) {
+        const float exit_deg = left_return ? 335 : 345;
+        const float brake_deg = left_return ? 310 : 315;
+        if (ring->late_probe && mission.angle >= exit_deg && prior_ticks == 2 && !sample->mask && !ring->bar_guard) {
+            MOTION_Abort();
+            mark(sample);
+            ring->phase = RING_SEARCH;
+            ring->since_ms = HAL_GetTick();
+            return search_exit(plan, sample);
+        }
+        ring->late_probe = mission.angle >= (left_return ? 325 : 338) && recent_edge && !ring->bar_guard &&
+            ring->streak >= 1 && is_plain_center(sample->mask);
+        if (mission.angle > brake_deg) {
+            float scale = 1 - fminf(1, (mission.angle - brake_deg) / 25) * (8.0f / ISLAND_RING_OUTER_PPS);
+            wheels.left *= scale;
+            wheels.right *= scale;
+        }
     }
     if (ring->profile == RING_SLOW_EXIT) {
         const float scale = exit_speed_scale(mission.angle);
@@ -219,6 +247,9 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
     if (cm > ISLAND_ALIGN_MAX_CM || HAL_GetTick() - mission.align_started_ms >= ISLAND_ALIGN_MAX_MS)
         return fault();
 
+    const bool centered = sample->periods == 1 && sample->mask == 6U;
+    const bool pair = centered && mission.align_centered;
+    mission.align_centered = centered;
     const bool searching = mission.align == ALIGN_PROBE || mission.align == ALIGN_RETURN;
     if (sample->mask != 0U) {
         if (!is_bar_mask(sample->mask) && sample->line_error != 0)
@@ -232,7 +263,7 @@ static MissionOutput align_rings(const IslandPlan *plan, const MissionSample *sa
             if (cm >= ISLAND_ALIGN_SHORT_CM) align_phase(ALIGN_RECENTER, sample);
         } else {
             const bool aligned = mission.align == ALIGN_RECENTER
-                ? distance_from(sample, mission.align_ref_l, mission.align_ref_r) >= ISLAND_ALIGN_RECENTER_CM
+                ? distance_from(sample, mission.align_ref_l, mission.align_ref_r) >= (pair ? 1.0f : ISLAND_ALIGN_RECENTER_CM)
                 : cm >= ISLAND_MID_ALIGN_CM;
             if (aligned && is_plain_center(sample->mask)) return start_ring(plan, sample, SECOND_RING);
         }

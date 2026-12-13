@@ -28,10 +28,13 @@ void transition(MissionState state)
     mission.line = (LineHistory){0};
     mission.task = (TaskReader){0};
     mission.damping = mission.gliding = false;
+    mission.link_ticks = 0;
     mission.stable_ticks = mission.dash_center = mission.turn_streak = 0;
+    mission.entry_hits = 0;
     mission.dash_side = 0;
     mission.bars = SEEK_FIRST;
     mission.bar_syncing = mission.align_probe_left = false;
+    mission.finish_bridge = false;
     mission.state = state;
     BT_Auto1Stage((uint8_t)state);
 }
@@ -208,7 +211,15 @@ static MissionOutput update_stage(const MissionSample *sample, float cm)
         const bool stripe = cm >= FINISH_MIN_CM && sample->mask == 0x0FU;
         if (turn_confirmed(stripe, ZEBRA_ENTRY_TICKS))
             return start_distance(sample, TRK_CROSS_FINISH, FINISH_CROSS_CM, FINISH_CROSS_PPS);
-        return stripe ? equal_speed(SIGN_CRUISE_PPS) : track_or_recover(sample);
+        if (cm >= FINISH_MIN_CM && (sample->mask & 9U) == 9U) {
+            mission.finish_bridge = true;
+            mission.finish_bridge_ms = HAL_GetTick();
+            return equal_speed(SIGN_CRUISE_PPS);
+        }
+        if (mission.finish_bridge && !sample->mask && HAL_GetTick() - mission.finish_bridge_ms <= 60)
+            return equal_speed(SIGN_CRUISE_PPS);
+        mission.finish_bridge = false;
+        return track_or_recover(sample);
     }
     case TRK_CROSS_FINISH: {
         const MissionOutput out = straight_update(sample);
@@ -226,6 +237,25 @@ static MissionOutput update_stage(const MissionSample *sample, float cm)
     default:
         return follow_turn(sample, cm);
     }
+}
+
+// 只在连接段和终点前的稳定区间增加共模速度，不改变转向差速。
+static float link_boost(const MissionSample *sample, float cm)
+{
+    float end = 0.0f;
+    if (mission.state == TRK_FIND_FINISH) {
+        if (cm >= 65 && cm < 85) end = 85;
+    } else if (cm >= LINK_FIRST_BEGIN_CM && cm < LINK_FIRST_END_CM) end = LINK_FIRST_END_CM;
+    else if (cm >= LINK_SECOND_BEGIN_CM && cm < LINK_SECOND_END_CM) end = LINK_SECOND_END_CM;
+    if (!end || sample->periods != 1U || !is_plain_center(sample->mask)) {
+        mission.link_ticks = 0;
+        return 0.0f;
+    }
+    const unsigned full = LINK_STABLE_TICKS + LINK_RAMP_TICKS - 1U;
+    if (mission.link_ticks < full) ++mission.link_ticks;
+    if (mission.link_ticks < LINK_STABLE_TICKS) return 0.0f;
+    const float ramp = (float)(mission.link_ticks - LINK_STABLE_TICKS + 1U) / LINK_RAMP_TICKS;
+    return LINK_BOOST_PPS * fminf(ramp, (end - cm) / LINK_TAPER_CM);
 }
 
 MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
@@ -253,12 +283,16 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
     if (sample->mask != 0U) mission.line.white_ticks = 0U;
     else if (mission.line.white_ticks < UINT8_MAX) ++mission.line.white_ticks;
     if (mission.launch_seeking && sample->mask == 0U) return launch_white(sample);
+    const bool was_pair = mission.line.last_mask == 6U;
     const bool regained = sample->mask != 0U && (mission.gliding || mission.launch_seeking);
     if (sample->mask != 0U) {
+        if (regained) mission.entry_hits = 0;
         mission.launch_seeking = false;
         mission.gliding = false;
     }
-    observe_line(sample);
+    if (mission.state != TRK_FIND_FINISH || (sample->mask & 9U) != 9U ||
+        distance_from(sample, mission.mark_l, mission.mark_r) < FINISH_MIN_CM)
+        observe_line(sample);
     const float cm = distance_from(sample, mission.mark_l, mission.mark_r);
 
     MissionOutput out = update_stage(sample, cm);
@@ -271,11 +305,20 @@ MissionOutput MISSION_UpdateAuto1(const MissionSample *sample)
     }
     if (out.drive == MISSION_TRACK) {
         out.reset_steering |= regained;
-        out.cruise_pps = mission_cruise_pps(distance_from(sample, mission.mark_l, mission.mark_r));
+        const float travel = distance_from(sample, mission.mark_l, mission.mark_r);
+        out.cruise_pps = mission_cruise_pps(travel);
+        // Clip the steering spike at center crossings only. Leave edge recovery intact.
+        if (mission.state == TRK_FIND_FINISH && travel < 16.0f &&
+            (sample->mask == 6U || (was_pair && is_plain_center(sample->mask))))
+            out.limit_turn = true;
+        if ((mission.state == TRK_ISLAND2_FIND || mission.state == TRK_FIND_FINISH) && !out.reset_steering && !mission.damping &&
+            !mission.recovering && !mission.gliding && out.cruise_pps == 0.0f)
+            out.boost_pps = link_boost(sample, travel);
+        else mission.link_ticks = 0;
         if (mission.damping && is_plain_center(sample->mask)) {
             out.cruise_pps = PIVOT_SETTLE_PPS;
             out.limit_turn = true;
         }
-    }
+    } else mission.link_ticks = 0;
     return out;
 }

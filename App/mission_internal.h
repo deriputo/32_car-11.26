@@ -14,7 +14,9 @@ typedef struct {
     uint32_t bar_l, bar_r, bar_start_tick, width_pulses[2], width_ticks[2];
     uint32_t bar_ticks[2], full_ticks[2];
     uint8_t center_ticks;
-    bool crossing_gap;
+    bool crossing_gap, anchored;
+    float anchor_cm, positions[2], gap_start_cm, gap_cm;
+    bool measuring_gap;
     float edge_cm, col1_search_cm;
 } TaskReader;
 
@@ -50,7 +52,7 @@ typedef struct {
     RingPhase phase;
     uint32_t since_ms;
     uint8_t edge_age, bar_guard, streak;
-    bool right, previous_plain;
+    bool right, previous_plain, late_probe;
 } RingContext;
 
 typedef enum { RIGHT_WAIT, RIGHT_RELOCK, RIGHT_READY } RightGate;
@@ -84,6 +86,8 @@ typedef struct {
     uint8_t capture_kind, turn_streak;
     LineHistory line;
     TaskReader task;
+    uint32_t finish_bridge_ms;
+    bool finish_bridge;
     CurveContext curve;
     CornerContext corner;
     RingContext ring;
@@ -92,7 +96,8 @@ typedef struct {
     bool launch_seeking, gliding, recovering;
     uint32_t glide_l, glide_r, glide_start_ms;
     uint32_t recovery_l, recovery_r;
-    uint8_t dash_center;
+    uint8_t dash_center, entry_hits;
+    uint32_t entry_l, entry_r;
     int8_t dash_side;
 
     // 出圆到首个右转之间交接的数据
@@ -102,7 +107,7 @@ typedef struct {
     uint32_t settle_started_ms, quiet_since_ms;
     bool damping;
     uint32_t damp_start;
-    uint8_t stable_ticks;
+    uint8_t stable_ticks, link_ticks;
 
     // 双横线与两圈之间的对齐
     enum { SEEK_FIRST, LEAVE_FIRST, SEEK_SECOND, SKIP_STRIPE } bars;
@@ -110,7 +115,7 @@ typedef struct {
     uint32_t first_bar_ms, bar_sync_l, bar_sync_r;
     bool bar_syncing;
     AlignPhase align;
-    bool align_probe_left;
+    bool align_probe_left, align_centered;
     uint32_t align_started_ms, align_ref_l, align_ref_r;
 } MissionContext;
 

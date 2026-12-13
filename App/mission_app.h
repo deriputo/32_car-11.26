@@ -53,6 +53,7 @@ typedef struct {
     MissionDrive drive;
     MotionOutput wheels;
     bool reset_steering, limit_turn;
+    float boost_pps;     // 仅当拍有效，不能随全白防抖沿用
     float cruise_pps;    // 循迹基础速度，0.0f 使用默认巡航
 } MissionOutput;
 

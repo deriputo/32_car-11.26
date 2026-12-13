@@ -65,6 +65,7 @@ typedef struct {
 static SpeedSample previous_sample;
 static SpeedWindowEntry speed_window[SPEED_WINDOW_SIZE];
 static uint8_t window_index;
+static float applied_boost;
 static PID_T steering_pid;   // 循迹外环，输入偏线误差，输出左右轮速度修正量
 static PID_T pid_speed_left;  // 左轮速度环 (内环)
 static PID_T pid_speed_right; // 右轮速度环 (内环)
@@ -141,6 +142,7 @@ void PID_ResetControllers(void)
     pid_reset(&steering_pid);
     pid_reset(&pid_speed_left);
     pid_reset(&pid_speed_right);
+    applied_boost = 0.0f;
     target_left = 0.0f;
     target_right = 0.0f;
 }
@@ -197,6 +199,12 @@ void PID_Task(void)
     BtControlSample control = {0};
     control.periods = interval.periods;
     const bool line_valid = read_line_error(&control);
+    // 全白防抖保留上一次的基础轮速和转向，先去掉只属于上一拍的增量。
+    if (applied_boost > 0.0f) {
+        target_left -= applied_boost;
+        target_right -= applied_boost;
+        applied_boost = 0.0f;
+    }
     const SysMode mode = SYS_GetMode();
     bool speed_loop = false;
     MotionOutput motion = {0};
@@ -226,6 +234,11 @@ void PID_Task(void)
         switch (output.drive) {
         case MISSION_TRACK:
             control.turn = track_targets(&control, line_valid, output.cruise_pps, output.limit_turn);
+            if (output.boost_pps > 0.0f) {
+                applied_boost = fminf(output.boost_pps, MAX_TARGET_SPEED_PPS - fmaxf(target_left, target_right));
+                target_left += applied_boost;
+                target_right += applied_boost;
+            }
             speed_loop = true;
             break;
         case MISSION_WHEELS:

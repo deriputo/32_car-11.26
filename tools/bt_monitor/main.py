@@ -282,6 +282,17 @@ class Monitor(Qt.QMainWindow):
         return super().eventFilter(watched, event)
 
     def _acknowledged(self, command):
+        if command.startswith("TASK,"):
+            parts = command.split(",")
+            if len(parts) == 3 and len(parts[2]) in (7, 10) and parts[2][1:].isdigit():
+                code, detail = parts[1:]
+                label = {"P":"位置判断", "S":"横带推断", "C":"⚠ 位置冲突，使用默认码", "D":"⚠ 信息不足，使用默认码", "M":"⚠ 补偿后横带落在 43–46 cm 模糊区，使用默认码"}.get(detail[0], "未知")
+                pos = [f"{int(v)/10:g} cm" if int(v) else "未记录" for v in (detail[1:4], detail[4:7])]
+                gap = f" · 断线 {int(detail[7:])/10:g} cm" if len(detail) == 10 and int(detail[7:]) else ""
+                order = "左→右 / 右→左" if code == "1" else "右→左 / 左→右"
+                pattern = "先细后粗" if code == "1" else "先粗后细"
+                self.control_ack.setText(f"{label} {code}（{pattern}）· 横带 {pos[0]} / {pos[1]} {gap} · 两岛 {order}")
+                return
         if command.startswith("STG1,"):
             stage = command.split(",", 1)[1]
             labels = (
@@ -319,7 +330,7 @@ class Monitor(Qt.QMainWindow):
             self.remote_enabled = command == "MODE,RC"
             self._update_controls()
         messages = {
-            "TASK,1": "识别到任务码 1（遮左·先细后粗）", "TASK,2": "识别到任务码 2（遮右·先粗后细）",
+            "TASK,1": "执行码 1（来源未知）", "TASK,2": "执行码 2（来源未知）",
             "TEST,TASK,1": "已预设任务码 1（遮左）", "TEST,TASK,2": "已预设任务码 2（遮右）",
             "MOTION,DONE": "标定动作完成", "MOTION,LINE": "标定动作已捕线",
             "MOTION,TIMEOUT": "标定动作超时停车", "MOTION,FAULT": "标定动作故障停车",

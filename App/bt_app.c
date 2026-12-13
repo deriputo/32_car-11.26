@@ -480,7 +480,20 @@ static void send_number_ack(const char *prefix, uint8_t value)
 
 void BT_Auto1Stage(uint8_t stage) { send_number_ack("$ACK,STG1,", stage); }
 void BT_Auto2Stage(uint8_t stage) { send_number_ack("$ACK,STG2,", stage); }
-void BT_TaskCode(uint8_t code) { send_number_ack("$ACK,TASK,", code); }
+// Single ACK with two zero-padded positions and gap in mm (000 = unavailable).
+void BT_TaskCode(uint8_t code, char source, unsigned first, unsigned second, unsigned gap)
+{
+    Frame frame;
+    frame.length = 0;
+    put_text(&frame, "$ACK,TASK,");
+    put_uint(&frame, code);
+    put(&frame, ',');
+    put(&frame, source);
+    for (unsigned div = 100; div; div /= 10) put(&frame, '0' + first / div % 10);
+    for (unsigned div = 100; div; div /= 10) put(&frame, '0' + second / div % 10);
+    for (unsigned div = 100; div; div /= 10) put(&frame, '0' + gap / div % 10);
+    (void)send_frame(&frame, false);
+}
 
 static void send_status_ack(const char *prefix, const char *status)
 {

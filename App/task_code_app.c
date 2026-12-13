@@ -3,15 +3,31 @@
 #include "bt_app.h"
 #include "sys_app.h"
 
-static void report_task_code(uint8_t code)
+static void report_task_code(uint8_t code, char source)
 {
+    TaskReader *t = &mission.task;
+    // A late reacquisition shortens both distances. Limit correction to the
+    // observed sweep and keep the middle row outside the position gates.
+    const float extra = t->gap_cm <= 20 ? 0 : t->gap_cm >= 27 ? 7 : t->gap_cm - 20;
+    const float a = t->positions[0] + extra, b = t->positions[1] + extra;
+    const bool front = a >= 35 && a <= 43;
+    const bool rear = (a >= 46 && a <= 52) || (b >= 46 && b <= 52);
+    if (front && rear) {
+        source = 'C';
+        code = TASK_FALLBACK_CODE;
+    } else if (front || rear) {
+        source = 'P';
+        code = front ? 2 : 1;
+    }
+    if (source == 'D' && a > 43 && a < 46) source = 'M';
     saved_task_code = code;
-    BT_TaskCode(code);
+    BT_TaskCode(code, source, (unsigned)(t->positions[0] * 10),
+                (unsigned)(t->positions[1] * 10), (unsigned)(t->gap_cm * 10));
 }
 
 static MissionOutput task_fallback(const MissionSample *sample, bool cross_gap)
 {
-    report_task_code(TASK_FALLBACK_CODE);
+    report_task_code(TASK_FALLBACK_CODE, 'D');
     mark(sample);
     if (cross_gap) return start_curve_gap(sample, CURVE_NORMAL);
     transition(TRK_CURVE_DASH);
@@ -41,6 +57,22 @@ MissionOutput read_task(const MissionSample *sample)
     const uint8_t mask = sample->mask;
     const bool on_bar = is_bar_mask(mask);
     const float search_cm = distance_from(sample, mission.mark_l, mission.mark_r);
+    // Measure uninterrupted white independently of the speed/probe strategy.
+    if (sample->periods != 1U) task->measuring_gap = false;
+    if (!mask && !task->completed && !task->on_bar && !task->anchored) {
+        if (!task->measuring_gap && search_cm < TASK_GAP_FALLBACK_MIN_CM && was_centered()) {
+            task->measuring_gap = true;
+            task->gap_start_cm = search_cm;
+        }
+    } else if (task->measuring_gap) {
+        const float gap = search_cm - task->gap_start_cm;
+        task->measuring_gap = false;
+        if (is_plain_center(mask) && gap >= 12 && gap <= 28) {
+            task->anchored = true;
+            task->anchor_cm = search_cm;
+            task->gap_cm = gap;
+        }
+    }
     uint8_t col = task->completed;
     const bool has_first = col != 0U || task->on_bar;
     const float win_cm = has_first ? distance_from(sample, task->col1_l, task->col1_r) : 0.0f;
@@ -88,6 +120,8 @@ MissionOutput read_task(const MissionSample *sample)
             return task_fallback(sample, false);
         if (task->streak >= TASK_STRIPE_TICKS) {
             if (on_bar) {
+                const float pos = (col ? task->col1_search_cm : 0) + task->edge_cm - task->anchor_cm;
+                if (task->anchored && pos > 0 && pos < 99) task->positions[col] = pos;
                 task->bar_l = task->edge_l;
                 task->bar_r = task->edge_r;
                 task->bar_start_tick = task->edge_ticks;
@@ -144,7 +178,12 @@ MissionOutput read_task(const MissionSample *sample)
     if (searching && mask == 0U && mission.gliding && search_cm >= TASK_GAP_FALLBACK_MIN_CM &&
         distance_from(sample, mission.glide_l, mission.glide_r) >= TASK_GAP_FALLBACK_CM)
         return task_fallback(sample, true);
-    if (searching && mask == 0U && search_cm < TASK_GAP_FALLBACK_MIN_CM && center_white_ready()) {
+    // A single inner sensor before the long gap can leave a large turn in
+    // the PID white hold. Synchronize immediately at the slower approach speed.
+    const bool approach = search_cm >= TASK_APPROACH_MIN_CM && search_cm <= TASK_APPROACH_MAX_CM &&
+                          !task->anchored && was_centered();
+    if (searching && mask == 0U && search_cm < TASK_GAP_FALLBACK_MIN_CM &&
+        (approach || center_white_ready())) {
         begin_glide(sample);
         const float glide_cm = distance_from(sample, mission.glide_l, mission.glide_r);
         if (glide_cm < TASK_WHITE_PROBE_CM) return white_straight(sample, TASK_CRUISE_PPS);
@@ -166,7 +205,7 @@ MissionOutput read_task(const MissionSample *sample)
             task->width_pulses[0] != task->width_pulses[1] ?
                 task->width_pulses[0] < task->width_pulses[1] :
                 task->width_ticks[0] <= task->width_ticks[1];
-        report_task_code(first_is_middle ? 1U : 2U);
+        report_task_code(first_is_middle ? 1U : 2U, 'S');
         if (clean_white) {
             mission.mark_l = task->bar2_end_l;
             mission.mark_r = task->bar2_end_r;

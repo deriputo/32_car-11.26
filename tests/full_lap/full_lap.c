@@ -2955,6 +2955,128 @@ static void curve_exit_limits(void)
     puts("PASS V2.5.2: white and total caps, dead wheel, clock and counter rollover");
 }
 
+static void link_boost_test(void)
+{
+    const unsigned bounds[][2] = {{55,95},{135,170},{65,85}};
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned start = bounds[j][0], end = bounds[j][1];
+        enter(j == 2 ? TRK_FIND_FINISH : TRK_ISLAND2_FIND);
+        observe(6, start-1, start-1);
+        for (int i=0; i<6; ++i) assert(observe(6,0,0).boost_pps == 0);
+        for (unsigned i=1; i<=6; ++i) {
+            observe(6, i==1, i==1);
+            const float expected = i<=3 ? 35 : 35+i-3;
+            assert(target_left == expected && target_right == expected);
+        }
+        observe(4,1,1);
+        assert(target_left + target_right == 66 && target_left > target_right);
+        const float l = target_left, r = target_right;
+        observe(0,0,0);
+        assert(target_left == l-3 && target_right == r-3);
+        observe(0,0,0);
+        assert(target_left == l-3 && target_right == r-3);
+        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        assert(target_left == 38 && target_right == 38);
+        next_periods = 2;
+        assert(observe(6,0,0).boost_pps == 0 && target_left == 35);
+        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        assert(observe(8,0,0).boost_pps == 0);
+        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        assert(observe(15,0,0).boost_pps == 0 && target_left == 35);
+        for (unsigned i=0; i<6; ++i) observe(6,0,0);
+        observe(6,end-start-5,end-start-5);
+        assert(target_left == 38);
+        for (int i=3; i>=0; --i) {
+            observe(6,1,1);
+            assert(target_left == 35 + 0.75f*i && target_right == target_left);
+        }
+    }
+    enter(TRK_FIND_FINISH);
+    observe(6,90,90);
+    for (int i=0; i<8; ++i) assert(observe(6,0,0).boost_pps == 0 && target_left == 35);
+    puts("PASS V2.6A link windows, ramp, steering, white hold, edge, bar, missed tick and finish isolation");
+}
+
+static void island_return_test(void)
+{
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        enter(TRK_ISLAND1_FIND);
+        saved_task_code = 2;
+        double_stripe(0);
+        observe(6, 2, 2);
+        observe(6, 95, 19);
+        observe(6, 1, 0);
+        observe(6, 1, 0);
+        assert(mission.state == TRK_ISLAND1_SECOND && mission.angle == 0);
+        observe(1, 15, 88);  // 310 degrees, outer left
+        for (unsigned tick = 0; tick < 4; ++tick) observe(0, 0, 1);
+        observe(4, 0, 1);
+        if (scenario == 1) next_periods = 2;
+        observe(4, 0, 1);   // 335 degrees, opposite inner
+        observe(scenario == 2 ? 15 : 0, 0, 1);
+        if (scenario == 1 || scenario == 2) {
+            assert(MOTION_IsActive() && mission.ring.phase != RING_SEARCH);
+            continue;
+        }
+        assert(mission.ring.phase == RING_SEARCH && !MOTION_IsActive());
+        if (scenario == 3) {
+            ms += RING_SEARCH_MS;
+            observe(0, 0, 0);
+            assert(mission.state == TRK_FAULT && MISSION_Diagnostics().stop_reason == 2);
+            continue;
+        }
+        observe(6, 0, 0);
+        observe(6, 1, 0);
+        assert(mission.state == TRK_ISLAND2_FIND && mission.capture_kind == 3);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        enter_single_center(i, true);
+        observe(0, 3, 3);
+        assert(mission.align == ALIGN_PROBE);
+        observe(6, 0, 0);
+        assert(mission.align == ALIGN_RECENTER);
+        observe(6, 1, 1);
+        assert(mission.state == islands[i].find + SECOND_RING);
+    }
+    enter(TRK_FIND_FINISH);
+    assert(observe(6, 1, 1).limit_turn);
+    assert(observe(4, 1, 1).limit_turn);
+    assert(!observe(4, 1, 1).limit_turn);
+    assert(!observe(8, 1, 1).limit_turn);
+    assert(!observe(6, 12, 12).limit_turn);
+    puts("PASS V2.6D left return, missed tick, bar, timeout, both alignments and exit damping");
+}
+
+static void entry_regression(void)
+{
+    enter_with_mask(TRK_START_TO_DASH, 0);
+    observe(0, 17, 17);
+    assert(mission.state == TRK_START_TO_DASH);
+    observe(0, 1, 1);
+    assert(mission.state == TRK_FAULT);
+    enter_with_mask(TRK_START_TO_DASH, 0);
+    assert(observe(6, 16, 16).reset_steering);
+    for (unsigned diff = 3; diff <= 5; diff += 2) {
+        enter(TRK_START_TO_DASH);
+        observe(1, 57, 57);
+        observe(1, 0, diff);
+        observe(0, 0, 0);
+        assert(target_left == (diff == 3 ? 19 : 25) && target_right == 35);
+        observe(0, 0, 2);
+        assert(target_left == 25 && target_right == 35);
+    }
+    for (unsigned mask = 2; mask <= 4; mask += 2) {
+        enter(TRK_TASK_CODE);
+        observe(6, 41, 41);
+        observe(mask, 0, 0);
+        assert_speed(observe(0, 0, 0), TASK_CRUISE_PPS);
+        assert(mission.gliding && !mission.task.crossing_gap);
+        observe(6, 17, 17);
+        assert(mission.task.anchored && !mission.gliding);
+    }
+    puts("PASS V2.6E launch, left wheel differential and both task approach directions");
+}
+
 int main(void)
 {
 
@@ -3044,6 +3166,61 @@ int main(void)
     curve_exit_gate();
     curve_exit_feedback();
     curve_exit_limits();
+    link_boost_test();
+    island_return_test();
+    entry_regression();
+    for (unsigned pos = 40; pos <= 48; pos += 8) {
+        enter(TRK_TASK_CODE);
+        for (unsigned i = 0; i < 6; ++i) observe(6, 10, 10);
+        observe(0, 0, 0);
+        observe(6, 18, 18);
+        observe(15, pos, pos);
+        observe(15, 1, 1);
+        observe(6, 1, 1);
+        observe(6, 1, 1);
+        observe(6, 13, 13);
+        assert(mission.state == TRK_CURVE_DASH && saved_task_code == (pos == 40 ? 2 : 1));
+    }
+    for (unsigned fast = 0; fast <= 1; ++fast) {
+        enter(TRK_TASK_CODE);
+        for (unsigned i = 0; i < 6; ++i) observe(6, 8, 8);
+        if (!fast) observe(2, 1, 1);
+        observe(0, 0, 0);
+        assert(mission.task.crossing_gap == (bool)fast);
+        for (unsigned i = 1; i < (fast ? 25U : 19U); ++i) observe(0, 1, 1);
+        observe(fast ? 2 : 6, 1, 1);
+        assert(mission.task.anchored);
+        observe(fast ? 15 : 11, fast ? 30 : 42, fast ? 31 : 43);
+        observe(fast ? 15 : 11, 1, 1);
+        observe(6, 1, 1);
+        observe(6, 1, 1);
+        observe(6, 13, 13);
+        assert(mission.state == TRK_CURVE_DASH && saved_task_code == 2);
+    }
+    puts("PASS V2.6C slow and late gap returns plus both position gates");
+    enter(TRK_ISLAND2_FIND);
+    saved_task_code = 1;
+    double_stripe(185);
+    observe(6, 2, 2);
+    observe(6, 95, 19);
+    observe(6, 1, 0);
+    assert(mission.state == TRK_ISLAND2_SECOND);
+    observe(1, 19, 95);
+    observe(0, 0, 2);
+    observe(4, 0, 2);
+    observe(4, 0, 2);
+    observe(0, 0, 1);
+    assert(mission.ring.phase == RING_SEARCH);
+    observe(6, 1, 0);
+    observe(6, 0, 1);
+    assert(mission.state == TRK_FIND_FINISH && mission.capture_kind == 3);
+    observe(4, 96, 96);
+    observe(13, 1, 1);
+    assert(mission.line.last_mask == 4);
+    assert_speed(observe(0, 1, 1), SIGN_CRUISE_PPS);
+    observe(6, 1, 1);
+    assert(mission.state == TRK_FIND_FINISH);
+    puts("PASS V2.6B final loop and finish guard");
     puts("PASS full lap: PID brake writes, corner fallback, both task codes, bars, resume and ISR stops");
     return 0;
 }

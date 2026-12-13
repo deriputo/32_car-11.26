@@ -104,7 +104,8 @@ MissionOutput launch_white(const MissionSample *sample)
 {
     begin_glide(sample);
     const float cm = distance_from(sample, mission.glide_l, mission.glide_r);
-    if (cm >= LAUNCH_WHITE_MAX_CM || HAL_GetTick() - mission.glide_start_ms >= LAUNCH_WHITE_MAX_MS)
+    const float end = mission.state == TRK_START_TO_DASH ? START_WHITE_MAX_CM : LAUNCH_WHITE_MAX_CM;
+    if (cm >= end || HAL_GetTick() - mission.glide_start_ms >= LAUNCH_WHITE_MAX_MS)
         return fault();
     if (cm < LAUNCH_STRAIGHT_CM)
         return synced_straight(sample, LAUNCH_WHITE_PPS, mission.glide_l, mission.glide_r);
@@ -135,6 +136,7 @@ MissionOutput step_recovery(const MissionSample *sample)
         mission.corner.gate = RIGHT_RELOCK;
         mission.corner.right_center = 0;
     }
+    mission.task.measuring_gap = false;
     mission.recovering = false;
     mission.line.white_ticks = 0U;
     return reacquire(sample);
@@ -143,6 +145,14 @@ MissionOutput step_recovery(const MissionSample *sample)
 MissionOutput track_or_recover(const MissionSample *sample)
 {
     if (mission.state == TRK_START_TO_DASH) {
+        if (sample->periods != 1 || (sample->mask && sample->mask != 1)) mission.entry_hits = 0;
+        if (sample->mask == 1 && sample->periods == 1) {
+            if (!mission.entry_hits) {
+                mission.entry_l = sample->left;
+                mission.entry_r = sample->right;
+            }
+            if (mission.entry_hits < 2) ++mission.entry_hits;
+        }
         if (sample->mask != 6 || sample->periods != 1) mission.dash_center = 0;
         else if (mission.dash_center < DASH_CENTER_CLEAR_TICKS &&
                  ++mission.dash_center == DASH_CENTER_CLEAR_TICKS) mission.dash_side = 0;
@@ -174,6 +184,15 @@ MissionOutput track_or_recover(const MissionSample *sample)
             begin_glide(sample);
             if (distance_from(sample, mission.glide_l, mission.glide_r) >= CENTER_WHITE_MAX_CM ||
                 HAL_GetTick() - mission.glide_start_ms >= CENTER_WHITE_MAX_MS) return fault();
+            // Count rotation already supplied by the initial outer-sensor correction.
+            if (mission.entry_hits == 2 && cm < START_ENTRY_END_CM &&
+                HAL_GetTick() - mission.glide_start_ms < START_ENTRY_PULL_MS) {
+                const float diff = (float)(sample->right - mission.entry_r) -
+                                   (float)(sample->left - mission.entry_l);
+                if (diff < START_ENTRY_DIFF_CM * WHEEL_PULSES_PER_CM)
+                    return wheel_targets(19, START_DASH_PULL_OUTER_PPS);
+                mission.entry_hits = 0;
+            }
             return mission.line.last_valid_error < 0.0f
                 ? wheel_targets(START_DASH_PULL_INNER_PPS, START_DASH_PULL_OUTER_PPS)
                 : wheel_targets(START_DASH_PULL_OUTER_PPS, START_DASH_PULL_INNER_PPS);
